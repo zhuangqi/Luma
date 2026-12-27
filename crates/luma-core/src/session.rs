@@ -123,6 +123,10 @@ impl Session {
     pub fn can_redo(&self) -> bool {
         !self.redo.is_empty()
     }
+    /// Width in the physical pixels used by both the preview and the exported PNG.
+    pub fn stroke_width_px(&self) -> f64 {
+        self.width * self.scale
+    }
     pub fn undo(&mut self) {
         if self.idle() {
             if let Some(s) = self.strokes.pop() {
@@ -180,7 +184,7 @@ impl Session {
                     mode: self.mode,
                     points: if rectangle { vec![p, p] } else { vec![p] },
                     rgb: self.rgb,
-                    width: self.width * self.scale,
+                    width: self.stroke_width_px(),
                 });
                 if rectangle {
                     Gesture::Rectangle
@@ -336,6 +340,27 @@ mod tests {
             }
         );
         assert_eq!(s.hit(p(101., 150.)), DRAW);
+    }
+    #[test]
+    fn stroke_width_matches_rendered_pixels_at_display_scale() {
+        for (scale, width, pixels) in [
+            (1., 3., 3.),
+            (1.25, 1.5, 1.875),
+            (1.5, 3., 4.5),
+            (1.75, 6., 10.5),
+            (2., 3., 6.),
+        ] {
+            let mut s = Session::new(800., 600., scale);
+            s.all();
+            s.width = width;
+            assert_eq!(s.stroke_width_px(), pixels);
+            for mode in [Mode::Rectangle, Mode::Pen] {
+                s.mode = mode;
+                s.down(p(100., 100.));
+                s.up(p(200., 200.));
+                assert_eq!(s.strokes.last().unwrap().width, pixels);
+            }
+        }
     }
     #[test]
     fn pen_undo_redo_move_and_new_path() {

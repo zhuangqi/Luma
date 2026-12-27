@@ -106,7 +106,8 @@ impl Editor {
             if !COLORS.contains(&self.colors.ink) {
                 items.push((Tool::Color(self.colors.ink), 24, String::new()));
             }
-            items.push((Tool::Width, 50, format!("{} px", s.width)));
+            let pixels = (s.stroke_width_px() * 1000.).round() / 1000.;
+            items.push((Tool::Width, 66, format!("{pixels} px")));
         }
         items.extend([
             (Tool::Undo, 46, "撤销".into()),
