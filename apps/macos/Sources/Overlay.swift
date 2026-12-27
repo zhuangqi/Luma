@@ -134,11 +134,11 @@ final class CaptureView: NSView {
       } else {
         shape = marks[i]
       }
-      let stroke = Ink(luma_stroke(model.raw, i))
+      let stroke = luma_stroke(model.raw, i)
       var t = CGAffineTransform(scaleX: 1 / model.sx, y: 1 / model.sy)
-      shape.path = stroke.path.copy(using: &t)
+      shape.path = Ink.previewPath(stroke).copy(using: &t)
       shape.lineWidth = stroke.width / model.sx
-      shape.strokeColor = stroke.color
+      shape.strokeColor = srgb(stroke.rgb)
     }
   }
   func refresh(rebuild: Bool = false) {

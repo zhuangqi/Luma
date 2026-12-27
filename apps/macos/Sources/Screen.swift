@@ -56,7 +56,7 @@ func lumaMenuIcon(in resources: URL? = Bundle.main.resourceURL) -> NSImage? {
   return image
 }
 
-final class Toast {
+@MainActor final class Toast {
   private var panel: NSPanel?
   private var dismiss: DispatchWorkItem?
   func hide() {

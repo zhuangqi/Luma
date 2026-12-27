@@ -52,7 +52,10 @@ private let out = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
   luma_undo(h)
   try expect(model.state.count == 0 && model.state.redo != 0, "undo")
   luma_redo(h)
-  let png = try model.snapshot()!.png()
+  let snapshot = model.snapshot()!
+  luma_clear(h)
+  try expect(model.state.count == 0 && snapshot.strokes.count == 1, "snapshot owns its strokes")
+  let png = try snapshot.png()
   let tmp = FileManager.default.temporaryDirectory.appendingPathComponent(
     "Luma 测试 \(UUID().uuidString)")
   defer { try? FileManager.default.removeItem(at: tmp) }

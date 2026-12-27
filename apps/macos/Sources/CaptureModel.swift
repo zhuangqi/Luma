@@ -15,35 +15,54 @@ enum DrawMode {
   static let select: UInt8 = 0, pen: UInt8 = 1, rectangle: UInt8 = 2
 }
 
-struct Ink {
-  let path: CGPath
+struct Ink: Sendable {
+  private let points: [CGPoint]
+  private let isRectangle: Bool
   let width: CGFloat
   let color: CGColor
 
   init(_ view: LumaStroke) {
-    let pts = UnsafeBufferPointer(start: view.points, count: view.count)
-    let p = CGMutablePath()
-    func point(_ i: Int) -> CGPoint { CGPoint(x: pts[i].x, y: pts[i].y) }
-    if view.mode == DrawMode.rectangle, pts.count == 2 {
-      p.addRect(
-        CGRect(x: pts[0].x, y: pts[0].y, width: pts[1].x - pts[0].x, height: pts[1].y - pts[0].y)
-          .standardized)
-    } else if !pts.isEmpty {
-      p.move(to: point(0))
-      if pts.count == 1 {
-        p.addLine(to: CGPoint(x: pts[0].x + 0.01, y: pts[0].y))
-      } else {
-        for i in 1..<(pts.count - 1) {
-          let a = point(i)
-          let b = point(i + 1)
-          p.addQuadCurve(to: CGPoint(x: (a.x + b.x) / 2, y: (a.y + b.y) / 2), control: a)
-        }
-        p.addLine(to: point(pts.count - 1))
-      }
+    // A stroke view borrows Rust storage only until the next edit. The PNG worker
+    // owns these coordinates and builds its own path after the editor closes.
+    points = UnsafeBufferPointer(start: view.points, count: view.count).map {
+      CGPoint(x: $0.x, y: $0.y)
     }
-    self.path = p
+    isRectangle = view.mode == DrawMode.rectangle
     width = view.width
     color = srgb(view.rgb)
+  }
+
+  // During a drag, consume the borrowed buffer synchronously instead of copying
+  // the whole stroke on every mouse event.
+  static func previewPath(_ view: LumaStroke) -> CGPath {
+    let points = UnsafeBufferPointer(start: view.points, count: view.count).lazy.map {
+      CGPoint(x: $0.x, y: $0.y)
+    }
+    return path(points, rectangle: view.mode == DrawMode.rectangle)
+  }
+
+  private static func path<Points: RandomAccessCollection>(_ points: Points, rectangle: Bool)
+    -> CGPath where Points.Index == Int, Points.Element == CGPoint
+  {
+    let p = CGMutablePath()
+    guard let first = points.first, let last = points.last else { return p }
+    if rectangle, points.count == 2 {
+      let size = CGSize(width: last.x - first.x, height: last.y - first.y)
+      p.addRect(CGRect(origin: first, size: size).standardized)
+    } else {
+      p.move(to: first)
+      if points.count == 1 {
+        p.addLine(to: CGPoint(x: first.x + 0.01, y: first.y))
+      } else {
+        for i in points.indices.dropFirst().dropLast() {
+          let a = points[i]
+          let b = points[i + 1]
+          p.addQuadCurve(to: CGPoint(x: (a.x + b.x) / 2, y: (a.y + b.y) / 2), control: a)
+        }
+        p.addLine(to: last)
+      }
+    }
+    return p
   }
 
   func draw(_ c: CGContext) {
@@ -51,7 +70,7 @@ struct Ink {
     c.setLineWidth(width)
     c.setLineJoin(.round)
     c.setLineCap(.round)
-    c.addPath(path)
+    c.addPath(Self.path(points, rectangle: isRectangle))
     c.strokePath()
   }
 }
@@ -87,7 +106,7 @@ final class CanvasModel {
   }
 }
 
-struct Snapshot {
+struct Snapshot: Sendable {
   let image: CGImage
   let area: CGRect
   let strokes: [Ink]
