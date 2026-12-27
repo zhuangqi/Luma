@@ -1,6 +1,22 @@
 import AppKit
 import Carbon.HIToolbox
 
+enum AppActivity {
+  case idle, checkingAccess, restarting, capturing, saving, quittingAfterSave
+
+  mutating func requestTermination() -> NSApplication.TerminateReply {
+    guard self == .saving || self == .quittingAfterSave else { return .terminateNow }
+    self = .quittingAfterSave
+    return .terminateLater
+  }
+
+  // AppKit only expects a reply when a quit request was deferred.
+  mutating func finishSaving(success: Bool) -> Bool? {
+    defer { self = .idle }
+    return self == .quittingAfterSave ? success : nil
+  }
+}
+
 @MainActor
 final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
   private let prefs = Preferences()
@@ -10,7 +26,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
   private var settingsShortcut: Any?
   private var overlay: [CaptureWindow] = []
   private var previousApp: NSRunningApplication?
-  private var busy = false
+  private var activity = AppActivity.idle
   private var activation = 0
   private let toast = Toast()
   private var cleanupTimer: Timer?
@@ -64,6 +80,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
   func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
     if overlay.isEmpty { showSettings() }
     return true
+  }
+  func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+    activity.requestTermination()
   }
   func applicationDidBecomeActive(_ n: Notification) {
     if preferences?.isVisible == true { prefs.access.refresh() }
@@ -168,10 +187,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     preferences?.makeKeyAndOrderFront(nil)
   }
   private func checkAccess() {
-    guard !busy, overlay.isEmpty else { return }
-    busy = true
+    guard activity == .idle, overlay.isEmpty else { return }
+    activity = .checkingAccess
     Task {
-      defer { busy = false }
+      defer { activity = .idle }
       do {
         try await prefs.access.check(Screens.checkAccess)
       } catch {
@@ -191,8 +210,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
   }
 
   private func restart() {
-    guard !busy, overlay.isEmpty, preferences?.attachedSheet == nil else { return }
-    busy = true
+    guard activity == .idle, overlay.isEmpty, preferences?.attachedSheet == nil else { return }
+    activity = .restarting
     prefs.stopRecording()
     key.unregister()
     let config = NSWorkspace.OpenConfiguration()
@@ -207,7 +226,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         NSApp.terminate(nil)
       } catch {
-        busy = false
+        activity = .idle
         if !key.register(prefs.shortcut) { prefs.error = "快捷键已被占用，请重新录制。" }
         alert("未能重启 Luma", error.localizedDescription)
       }
@@ -233,11 +252,13 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
   }
 
   private func start() {
-    guard !busy, overlay.isEmpty, NSApp.modalWindow == nil, preferences?.attachedSheet == nil else {
+    guard activity == .idle, overlay.isEmpty, NSApp.modalWindow == nil,
+      preferences?.attachedSheet == nil
+    else {
       return
     }
     prefs.stopRecording()
-    busy = true
+    activity = .capturing
     toast.hide()
     let front = NSWorkspace.shared.frontmostApplication
     previousApp =
@@ -245,7 +266,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     preferences?.close()
     let token = activation
     Task {
-      defer { busy = false }
+      defer { activity = .idle }
       do {
         let frames = try await prefs.access.perform(Screens.capture)
         guard activation == token else { return }
@@ -302,23 +323,28 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     previousApp = nil
   }
   private func finish(_ snap: Snapshot, screen: NSScreen) {
-    guard !busy else { return }
-    busy = true
+    guard activity == .idle else { return }
+    activity = .saving
     let displayID = screen.displayID
     dismiss()
     io.async {
       do {
         let saved = try Library.standard.save(snap.png())
         DispatchQueue.main.async {
-          self.busy = false
           self.lastURL = saved.url
           self.copyItem.isHidden = false
           self.copy(saved.url, screen: NSScreen.screens.first(where: { $0.displayID == displayID }))
+          if let quit = self.activity.finishSaving(success: true) {
+            NSApp.reply(toApplicationShouldTerminate: quit)
+            return
+          }
           if saved.tracked { self.sweep() } else { self.prefs.cleanupNotice = "本次截图未能登记，将自动保留。" }
         }
       } catch {
         DispatchQueue.main.async {
-          self.busy = false
+          if let quit = self.activity.finishSaving(success: false) {
+            NSApp.reply(toApplicationShouldTerminate: quit)
+          }
           self.alert("截图保存失败", error.localizedDescription)
         }
       }

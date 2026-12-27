@@ -34,6 +34,24 @@ private func rgb(_ img: CGImage, x: Int, y: Int) -> UInt32 {
 
 private let out = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
   .appendingPathComponent("build")
+@MainActor private func verifyQuitDuringSave() throws {
+  for var state in [AppActivity.idle, .checkingAccess, .capturing, .restarting] {
+    try expect(state.requestTermination() == .terminateNow, "only a save defers quitting")
+  }
+  for success in [true, false] {
+    var state = AppActivity.saving
+    try expect(state.finishSaving(success: success) == nil, "ordinary save needs no quit reply")
+    try expect(state == .idle, "ordinary save resets activity")
+    state = .saving
+    try expect(state.requestTermination() == .terminateLater, "wait for the PNG write")
+    try expect(state.requestTermination() == .terminateLater, "repeated quit still waits")
+    try expect(state.finishSaving(success: success) == success, "cancel quit if the write fails")
+    try expect(
+      state == .idle && state.requestTermination() == .terminateNow, "quit after completion")
+  }
+  print("PASS  Quit during save · wait for write · keep open on failure")
+}
+
 @MainActor private func verifyCore() throws {
   let model = CanvasModel(fixture(), size: CGSize(width: 720, height: 460))
   let h = model.raw
@@ -431,6 +449,7 @@ private func streamError(_ code: SCStreamError.Code) -> NSError {
         try verifyUI()
         try await verifySettings()
       } else {
+        try verifyQuitDuringSave()
         try verifyCore()
         try await verifyAccess()
       }
