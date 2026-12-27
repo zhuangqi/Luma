@@ -38,7 +38,7 @@ run: macos
 	open $(APP)
 
 core-test:
-	env cargo test --locked -p luma-core
+	env cargo test --locked --workspace
 
 build/Check: $(SWIFT_SRC) apps/macos/Tests/Verify.swift crates/luma-core/include/luma.h target/release/libluma_core.a build/Luma.icns
 	xcrun swiftc $(filter-out -O -whole-module-optimization,$(SWIFT_FLAGS)) $(filter-out apps/macos/Sources/Entry.swift,$(SWIFT_SRC)) apps/macos/Tests/Verify.swift target/release/libluma_core.a -o build/Check

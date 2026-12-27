@@ -77,7 +77,7 @@ make ui-test   # 在已登录的 macOS 桌面运行界面测试
 在安装了 Windows SDK 的 Visual Studio 开发者 PowerShell 中运行以下命令。使用 MSVC 工具链时需有 `rc.exe`。
 
 ```powershell
-cargo test --locked -p luma-core
+cargo test --locked --workspace
 cargo build -p luma-windows --release --locked
 .\target\release\Luma.exe
 ```

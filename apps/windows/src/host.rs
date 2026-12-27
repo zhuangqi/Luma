@@ -1,4 +1,5 @@
 use crate::{
+    dispatch::dispatch,
     editor::{Decision, Editor},
     settings::*,
     windows_io::*,
@@ -21,7 +22,6 @@ use windows_sys::Win32::{
 };
 
 const TRAY: u32 = WM_APP + 1;
-const FINISHED: u32 = WM_APP + 2;
 const PREPARE: usize = 1;
 const EXPIRY: usize = 2;
 const MAIN_CLASS: &str = "Luma.Capture.Settings.1";
@@ -198,7 +198,8 @@ impl App {
         std::thread::spawn(move || {
             let result = lib.save(&pixels, w, h).map_err(|e| e.to_string());
             if tx.send(result).is_ok() {
-                PostMessageW(hwnd as HWND, FINISHED, 0, 0);
+                // Wake an idle UI thread. The channel owns the result.
+                PostMessageW(hwnd as HWND, WM_NULL, 0, 0);
             }
         });
     }
@@ -328,7 +329,6 @@ impl App {
                 WM_RBUTTONUP => self.menu(),
                 _ => {}
             },
-            FINISHED => self.saved(),
             _ if msg == self.taskbar && msg != 0 => {
                 self.tray(NIM_ADD, None);
             }
@@ -339,10 +339,16 @@ impl App {
 }
 
 unsafe extern "system" fn procedure(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
-    // Win32 sends synchronous nested messages. Never hand out two mutable App references.
     let result = APP.with(|slot| {
-        let mut guard = slot.try_borrow_mut().ok()?;
-        guard.as_mut()?.handle(h, msg, w, l)
+        dispatch(
+            slot,
+            |app| app.handle(h, msg, w, l),
+            |app| {
+                if app.busy {
+                    app.saved();
+                }
+            },
+        )
     });
     result.unwrap_or_else(|| DefWindowProcW(h, msg, w, l))
 }
