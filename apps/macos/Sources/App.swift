@@ -14,8 +14,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
   private var activation = 0
   private let toast = Toast()
   private var cleanupTimer: Timer?
-  private var cleanupVersion = 0
-  private var cleanupWork: DispatchWorkItem?
+  private var cleanupWork: Progress?
   private let io = DispatchQueue(label: "app.luma.capture.io", qos: .userInitiated)
   private var lastURL: URL?
   private var captureItem: NSMenuItem!
@@ -338,16 +337,16 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     cleanupTimer = nil
     cleanupWork?.cancel()
     cleanupWork = nil
-    cleanupVersion += 1
-    let token = cleanupVersion
     let seconds = prefs.seconds
     prefs.cleanupNotice = ""
     guard seconds > 0 else { return }
-    let work = DispatchWorkItem { [weak self] in
-      guard let self else { return }
-      let result = Library.standard.sweep(seconds: UInt64(seconds))
+    let work = Progress(totalUnitCount: 1)
+    cleanupWork = work
+    io.async { [weak self] in
+      guard let self, !work.isCancelled else { return }
+      let result = Library.standard.sweep(seconds: UInt64(seconds), progress: work)
       DispatchQueue.main.async { [self] in
-        guard token == self.cleanupVersion else { return }
+        guard self.cleanupWork === work else { return }
         self.cleanupWork = nil
         if result.failures > 0 { self.prefs.cleanupNotice = "部分截图暂时无法移至废纸篓，稍后会重试。" }
         if let url = self.lastURL, !FileManager.default.fileExists(atPath: url.path) {
@@ -362,7 +361,5 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
       }
     }
-    cleanupWork = work
-    io.async(execute: work)
   }
 }

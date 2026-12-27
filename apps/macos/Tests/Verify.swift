@@ -67,6 +67,12 @@ private let out = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
   try expect(rgb(pic, x: 85, y: 530) == 0xe8eef8, "not flipped")
   try expect(rgb(pic, x: 0, y: 0) == 0x15967a, "background is intact")
   try expect(library.sweep(seconds: 0).moved == 0, "never expire")
+  let cancelled = Progress(totalUnitCount: 1)
+  cancelled.cancel()
+  let stopped = library.sweep(seconds: 3600, progress: cancelled)
+  try expect(
+    stopped.moved == 0 && stopped.failures == 0 && stopped.next_secs == 0,
+    "cancelled cleanup leaves pending receipts for the next policy")
   let sweep = library.sweep(seconds: 3600)
   try expect(
     sweep.moved == 0 && sweep.next_secs > 3500 && sweep.next_secs <= 3600, "retention timer")

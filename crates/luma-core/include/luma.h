@@ -39,3 +39,7 @@ LumaStroke luma_stroke(const LumaSession *s, size_t index);
 LumaSaved luma_save(const char *root,const char *receipts,const char *stamp,const uint8_t *png,size_t len);
 void luma_string_free(char *value);
 LumaSweep luma_sweep(const char *root,const char *receipts,uint64_t seconds,uint8_t (*recycle)(const char*));
+// Synchronous. The context is borrowed only while this call is running.
+LumaSweep luma_sweep_cancellable(const char *root, const char *receipts, uint64_t seconds,
+                                 const void *context, uint8_t (*cancelled)(const void *),
+                                 uint8_t (*recycle)(const char *));

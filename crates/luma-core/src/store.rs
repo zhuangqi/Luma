@@ -136,13 +136,23 @@ impl Sweep {
 }
 
 pub fn sweep(root: &Path, receipts: &Path, ttl: u64, recycle: impl FnMut(&Path) -> bool) -> Sweep {
-    sweep_at(root, receipts, ttl, now_secs(), recycle)
+    sweep_unless_cancelled(root, receipts, ttl, || false, recycle)
+}
+pub(crate) fn sweep_unless_cancelled(
+    root: &Path,
+    receipts: &Path,
+    ttl: u64,
+    cancelled: impl Fn() -> bool,
+    recycle: impl FnMut(&Path) -> bool,
+) -> Sweep {
+    sweep_at(root, receipts, ttl, now_secs(), cancelled, recycle)
 }
 fn sweep_at(
     root: &Path,
     receipts: &Path,
     ttl: u64,
     now: u64,
+    cancelled: impl Fn() -> bool,
     mut recycle: impl FnMut(&Path) -> bool,
 ) -> Sweep {
     let mut report = Sweep::default();
@@ -158,6 +168,9 @@ fn sweep_at(
         }
     };
     for item in files {
+        if cancelled() {
+            break;
+        }
         let Ok(item) = item else {
             report.retry();
             continue;
@@ -209,6 +222,10 @@ fn sweep_at(
             // Renamed, replaced, linked or edited by the user: relinquish ownership.
             let _ = fs::remove_file(path);
             continue;
+        }
+        // Reading the receipt and file metadata can outlive a change of retention policy.
+        if cancelled() {
+            break;
         }
         if recycle(&candidate) {
             report.moved += 1;
@@ -277,22 +294,61 @@ mod tests {
         .unwrap();
         let ts = stamp.lines().next().unwrap().parse::<u64>().unwrap();
         assert_eq!(
-            sweep_at(&t.root(), &t.records(), 0, ts + 99, |_| panic!()).next_secs,
+            sweep_at(&t.root(), &t.records(), 0, ts + 99, || false, |_| panic!()).next_secs,
             0
         );
         assert_eq!(
-            sweep_at(&t.root(), &t.records(), 60, ts + 20, |_| panic!()).next_secs,
+            sweep_at(&t.root(), &t.records(), 60, ts + 20, || false, |_| panic!()).next_secs,
             40
         );
-        let retry = sweep_at(&t.root(), &t.records(), 60, ts + 60, |_| false);
+        let retry = sweep_at(&t.root(), &t.records(), 60, ts + 60, || false, |_| false);
         assert_eq!((retry.failures, retry.next_secs), (1, 300));
-        let done = sweep_at(&t.root(), &t.records(), 60, ts + 62, |f| {
-            assert_eq!(f, p);
-            fs::rename(f, t.0.join("trash")).is_ok()
-        });
+        let done = sweep_at(
+            &t.root(),
+            &t.records(),
+            60,
+            ts + 62,
+            || false,
+            |f| {
+                assert_eq!(f, p);
+                fs::rename(f, t.0.join("trash")).is_ok()
+            },
+        );
         assert_eq!(done.moved, 1);
         assert!(other.exists());
         assert!(!p.exists());
+    }
+    #[test]
+    fn cancelled_sweep_leaves_remaining_screenshots_and_receipts_intact() {
+        let t = Temp::new();
+        for _ in 0..3 {
+            t.save();
+        }
+        let cancelled = std::cell::Cell::new(false);
+        let report = sweep_at(
+            &t.root(),
+            &t.records(),
+            1,
+            u64::MAX,
+            || cancelled.get(),
+            |p| {
+                fs::rename(p, t.0.join("recycled")).unwrap();
+                cancelled.set(true);
+                true
+            },
+        );
+        assert_eq!((report.moved, report.failures), (1, 0));
+        assert_eq!(fs::read_dir(t.root()).unwrap().count(), 2);
+        assert_eq!(fs::read_dir(t.records()).unwrap().count(), 2);
+        let later = sweep_at(
+            &t.root(),
+            &t.records(),
+            1,
+            u64::MAX,
+            || false,
+            |p| fs::rename(p, t.0.join(p.file_name().unwrap())).is_ok(),
+        );
+        assert_eq!(later.moved, 2);
     }
     #[test]
     fn changes_protect_files() {
@@ -308,7 +364,7 @@ mod tests {
             std::os::unix::fs::symlink(&edited, link).unwrap();
         }
         assert_eq!(
-            sweep_at(&t.root(), &t.records(), 1, u64::MAX, |_| panic!()).moved,
+            sweep_at(&t.root(), &t.records(), 1, u64::MAX, || false, |_| panic!()).moved,
             0
         );
         assert_eq!(fs::read_to_string(edited).unwrap(), "edited");
@@ -327,7 +383,7 @@ mod tests {
         fs::remove_file(&records).unwrap();
         fs::create_dir(&records).unwrap();
         assert_eq!(
-            sweep_at(&t.root(), &records, 1, u64::MAX, |_| panic!()).moved,
+            sweep_at(&t.root(), &records, 1, u64::MAX, || false, |_| panic!()).moved,
             0
         );
         assert!(saved.path.exists());

@@ -151,14 +151,22 @@ struct Library {
     guard result.status >= 0 else { throw Failure(str) }
     return (URL(fileURLWithPath: str), result.status == 0)
   }
-  func sweep(seconds: UInt64) -> LumaSweep {
-    luma_sweep(folder.path, receipts.path, seconds) { path in
-      guard let path else { return 0 }
-      do {
-        try FileManager.default.trashItem(
-          at: URL(fileURLWithPath: String(cString: path)), resultingItemURL: nil)
-        return 1
-      } catch { return 0 }
+  func sweep(seconds: UInt64, progress: Progress = Progress(totalUnitCount: 1)) -> LumaSweep {
+    withExtendedLifetime(progress) {
+      luma_sweep_cancellable(
+        folder.path, receipts.path, seconds, Unmanaged.passUnretained(progress).toOpaque(),
+        { context in
+          guard let context else { return 1 }
+          return Unmanaged<Progress>.fromOpaque(context).takeUnretainedValue().isCancelled ? 1 : 0
+        }
+      ) { path in
+        guard let path else { return 0 }
+        do {
+          try FileManager.default.trashItem(
+            at: URL(fileURLWithPath: String(cString: path)), resultingItemURL: nil)
+          return 1
+        } catch { return 0 }
+      }
     }
   }
   @discardableResult static func copyPath(_ url: URL, to board: NSPasteboard = .general) -> Bool {

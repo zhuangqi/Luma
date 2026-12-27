@@ -2,7 +2,7 @@
 //! provides valid UTF-8 C strings and owns all input buffers for the call duration.
 use crate::*;
 use std::{
-    ffi::{c_char, CStr, CString},
+    ffi::{c_char, c_void, CStr, CString},
     path::Path,
 };
 #[repr(C)]
@@ -156,12 +156,24 @@ pub unsafe extern "C" fn luma_sweep(
     seconds: u64,
     recycle: extern "C" fn(*const c_char) -> u8,
 ) -> Sweep {
+    luma_sweep_cancellable(root, records, seconds, std::ptr::null(), None, recycle)
+}
+#[no_mangle]
+pub unsafe extern "C" fn luma_sweep_cancellable(
+    root: *const c_char,
+    records: *const c_char,
+    seconds: u64,
+    context: *const c_void,
+    cancelled: Option<extern "C" fn(*const c_void) -> u8>,
+    recycle: extern "C" fn(*const c_char) -> u8,
+) -> Sweep {
     let root = CStr::from_ptr(root).to_string_lossy();
     let records = CStr::from_ptr(records).to_string_lossy();
-    sweep(
+    store::sweep_unless_cancelled(
         Path::new(root.as_ref()),
         Path::new(records.as_ref()),
         seconds,
+        || cancelled.is_some_and(|check| check(context) != 0),
         |p| CString::new(p.to_string_lossy().as_bytes()).is_ok_and(|s| recycle(s.as_ptr()) != 0),
     )
 }
