@@ -60,7 +60,6 @@ pub fn save_png(root: &Path, receipts: &Path, stamp: &str, data: &[u8]) -> io::R
         ));
     }
     fs::create_dir_all(root)?;
-    fs::create_dir_all(receipts)?;
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -78,8 +77,11 @@ pub fn save_png(root: &Path, receipts: &Path, stamp: &str, data: &[u8]) -> io::R
             let _ = fs::remove_file(&path); // own incomplete creation only
             return Err(e);
         }
-        drop(file); // Windows finalizes write times when the last writing handle is closed.
+        // Windows finalizes write times when the last writing handle is closed.
+        drop(file);
+        // Retention bookkeeping is optional. A failure here must not lose the screenshot.
         let track = || -> io::Result<()> {
+            fs::create_dir_all(receipts)?;
             let key = identity(&fs::symlink_metadata(&path)?)?;
             let mut receipt = new_file(&receipts.join(format!("{name}.v1")))?;
             write!(receipt, "{}\n{key}", now_secs())
@@ -310,6 +312,25 @@ mod tests {
             0
         );
         assert_eq!(fs::read_to_string(edited).unwrap(), "edited");
+    }
+    #[test]
+    fn saves_even_when_receipts_directory_is_unavailable() {
+        let t = Temp::new();
+        let records = t.records();
+        fs::create_dir_all(records.parent().unwrap()).unwrap();
+        fs::write(&records, "unrelated file").unwrap();
+        let data = b"\x89PNG\r\n\x1a\nexample";
+        let saved = save_png(&t.root(), &records, "20261227-225959", data).unwrap();
+        assert!(!saved.tracked);
+        assert_eq!(fs::read(&saved.path).unwrap(), data);
+        assert_eq!(fs::read_to_string(&records).unwrap(), "unrelated file");
+        fs::remove_file(&records).unwrap();
+        fs::create_dir(&records).unwrap();
+        assert_eq!(
+            sweep_at(&t.root(), &records, 1, u64::MAX, |_| panic!()).moved,
+            0
+        );
+        assert!(saved.path.exists());
     }
     #[test]
     fn rejects_non_png_and_paths() {
