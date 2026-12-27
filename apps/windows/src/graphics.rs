@@ -1,0 +1,243 @@
+//! Native, top-down BGRA surfaces. The screen is sampled once, before the overlay opens.
+use crate::windows_io::wide;
+use luma_core::{Rect as Area, Stroke};
+use std::ptr::null_mut;
+use windows_sys::Win32::{
+    Foundation::*,
+    Graphics::{Gdi::*, GdiPlus as gp},
+};
+
+pub fn rect(left: i32, top: i32, width: i32, height: i32) -> RECT {
+    RECT {
+        left,
+        top,
+        right: left + width,
+        bottom: top + height,
+    }
+}
+pub fn bgr(rgb: u32) -> u32 {
+    (rgb & 0xff00) | (rgb & 255) << 16 | (rgb >> 16) & 255
+}
+
+pub struct Surface {
+    pub dc: HDC,
+    pub w: i32,
+    pub h: i32,
+    bmp: HBITMAP,
+    old: HGDIOBJ,
+    bits: *const u8,
+}
+impl Surface {
+    pub unsafe fn new(w: i32, h: i32) -> Option<Self> {
+        if w < 1 || h < 1 || w as u64 * h as u64 > 200_000_000 {
+            return None;
+        }
+        let dc = CreateCompatibleDC(null_mut());
+        if dc.is_null() {
+            return None;
+        }
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits = null_mut();
+        let bmp = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+        if bmp.is_null() {
+            DeleteDC(dc);
+            return None;
+        }
+        let old = SelectObject(dc, bmp);
+        if old.is_null() {
+            DeleteObject(bmp);
+            DeleteDC(dc);
+            return None;
+        }
+        Some(Self {
+            dc,
+            w,
+            h,
+            bmp,
+            old,
+            bits: bits.cast(),
+        })
+    }
+    pub unsafe fn freeze(bounds: RECT) -> Option<Self> {
+        let s = Self::new(bounds.right - bounds.left, bounds.bottom - bounds.top)?;
+        let screen = GetDC(null_mut());
+        if screen.is_null() {
+            return None;
+        }
+        let ok = BitBlt(
+            s.dc,
+            0,
+            0,
+            s.w,
+            s.h,
+            screen,
+            bounds.left,
+            bounds.top,
+            SRCCOPY | CAPTUREBLT,
+        );
+        ReleaseDC(null_mut(), screen);
+        (ok != 0).then_some(s)
+    }
+    pub unsafe fn export(&self, a: Area, marks: &[Stroke]) -> Option<(Vec<u8>, u32, u32)> {
+        let dst = Self::new(a.w as i32, a.h as i32)?;
+        if BitBlt(
+            dst.dc, 0, 0, dst.w, dst.h, self.dc, a.x as i32, a.y as i32, SRCCOPY,
+        ) == 0
+        {
+            return None;
+        }
+        if !marks.is_empty() && !draw_ink(dst.dc, marks, a.x as f32, a.y as f32) {
+            return None;
+        }
+        GdiFlush();
+        let pixels = std::slice::from_raw_parts(dst.bits, dst.w as usize * dst.h as usize * 4);
+        let mut rgb = Vec::with_capacity(pixels.len() / 4 * 3);
+        for p in pixels.chunks_exact(4) {
+            rgb.extend_from_slice(&[p[2], p[1], p[0]]);
+        }
+        Some((rgb, dst.w as u32, dst.h as u32))
+    }
+}
+impl Drop for Surface {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.dc, self.old);
+            DeleteObject(self.bmp);
+            DeleteDC(self.dc);
+        }
+    }
+}
+
+pub struct Font(pub HFONT);
+impl Font {
+    pub unsafe fn new(px: i32, weight: i32) -> Self {
+        Self(CreateFontW(
+            -px,
+            0,
+            0,
+            0,
+            weight,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET as u32,
+            0,
+            0,
+            CLEARTYPE_QUALITY as u32,
+            0,
+            wide("Microsoft YaHei UI").as_ptr(),
+        ))
+    }
+}
+impl Drop for Font {
+    fn drop(&mut self) {
+        unsafe {
+            DeleteObject(self.0);
+        }
+    }
+}
+pub unsafe fn label(dc: HDC, font: &Font, text: &str, mut r: RECT, color: u32, align: u32) {
+    let old = SelectObject(dc, font.0);
+    SetBkMode(dc, TRANSPARENT as i32);
+    SetTextColor(dc, bgr(color));
+    DrawTextW(
+        dc,
+        wide(text).as_ptr(),
+        -1,
+        &mut r,
+        align | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS,
+    );
+    SelectObject(dc, old);
+}
+pub unsafe fn fill(dc: HDC, r: RECT, color: u32) {
+    let b = CreateSolidBrush(bgr(color));
+    FillRect(dc, &r, b);
+    DeleteObject(b);
+}
+pub unsafe fn rounded(dc: HDC, r: RECT, color: u32, radius: i32) {
+    let brush = CreateSolidBrush(bgr(color));
+    let old = SelectObject(dc, brush);
+    let prior = SelectObject(dc, GetStockObject(NULL_PEN));
+    RoundRect(
+        dc,
+        r.left,
+        r.top,
+        r.right + 1,
+        r.bottom + 1,
+        radius * 2,
+        radius * 2,
+    );
+    SelectObject(dc, prior);
+    SelectObject(dc, old);
+    DeleteObject(brush);
+}
+pub unsafe fn draw_ink(dc: HDC, marks: &[Stroke], dx: f32, dy: f32) -> bool {
+    if marks.is_empty() {
+        return true;
+    }
+    let mut g = null_mut();
+    if gp::GdipCreateFromHDC(dc, &mut g) != 0 {
+        return false;
+    }
+    gp::GdipSetSmoothingMode(g, gp::SmoothingModeAntiAlias);
+    let mut ok = true;
+    for s in marks {
+        let mut pen = null_mut();
+        if gp::GdipCreatePen1(s.rgb | 0xff000000, s.width as f32, gp::UnitPixel, &mut pen) != 0 {
+            ok = false;
+            break;
+        }
+        gp::GdipSetPenStartCap(pen, gp::LineCapRound);
+        gp::GdipSetPenEndCap(pen, gp::LineCapRound);
+        gp::GdipSetPenLineJoin(pen, gp::LineJoinRound);
+        let pts: Vec<_> = s
+            .points
+            .iter()
+            .map(|p| gp::PointF {
+                X: p.x as f32 - dx,
+                Y: p.y as f32 - dy,
+            })
+            .collect();
+        let status = match pts.len() {
+            0 => 0,
+            1 => gp::GdipDrawLine(g, pen, pts[0].X, pts[0].Y, pts[0].X + 0.1, pts[0].Y),
+            2 if s.mode == luma_core::Mode::Rectangle => gp::GdipDrawRectangle(
+                g,
+                pen,
+                pts[0].X.min(pts[1].X),
+                pts[0].Y.min(pts[1].Y),
+                (pts[0].X - pts[1].X).abs(),
+                (pts[0].Y - pts[1].Y).abs(),
+            ),
+            2 => gp::GdipDrawLines(g, pen, pts.as_ptr(), 2),
+            _ => gp::GdipDrawCurve2(g, pen, pts.as_ptr(), pts.len() as i32, 0.3),
+        };
+        gp::GdipDeletePen(pen);
+        ok &= status == 0;
+    }
+    gp::GdipDeleteGraphics(g);
+    ok
+}
+pub unsafe fn dim(dc: HDC, w: i32, h: i32) {
+    let mut g = null_mut();
+    if gp::GdipCreateFromHDC(dc, &mut g) != 0 {
+        return;
+    }
+    let mut brush = null_mut();
+    if gp::GdipCreateSolidFill(0x77000000, &mut brush) == 0 {
+        gp::GdipFillRectangleI(g, brush.cast(), 0, 0, w, h);
+        gp::GdipDeleteBrush(brush.cast());
+    }
+    gp::GdipDeleteGraphics(g);
+}

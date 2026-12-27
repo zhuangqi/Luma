@@ -1,0 +1,180 @@
+import AppKit
+
+enum Tool: Hashable {
+  case select, rectangle, pen
+  case color(UInt32)
+  case width, undo, redo, reset, cancel, finish
+}
+
+private final class ToolButton: NSButton {
+  var tool: Tool = .select
+  var selected = false { didSet { needsDisplay = true } }
+  var lineWidth: CGFloat = 3 { didSet { needsDisplay = true } }
+  var hover = false { didSet { needsDisplay = true } }
+  var symbol: String?
+  override var acceptsFirstResponder: Bool { false }
+  override func updateTrackingAreas() {
+    super.updateTrackingAreas()
+    trackingAreas.forEach(removeTrackingArea)
+    addTrackingArea(
+      NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeAlways], owner: self))
+  }
+  override func mouseEntered(with event: NSEvent) {
+    hover = true
+    NSCursor.pointingHand.set()
+  }
+  override func mouseExited(with event: NSEvent) {
+    hover = false
+    NSCursor.crosshair.set()
+  }
+  override func draw(_ dirtyRect: NSRect) {
+    let c = NSGraphicsContext.current!.cgContext
+    let mid = CGPoint(x: bounds.midX, y: bounds.midY)
+    c.saveGState()
+    if !isEnabled { c.setAlpha(0.32) }
+    if tool == .finish || selected || (hover && isEnabled) || isHighlighted {
+      let color: NSColor
+      if tool == .finish {
+        color = NSColor(srgbRed: 0.12, green: hover ? 0.60 : 0.51, blue: 1, alpha: 1)
+      } else if selected {
+        color = .white.withAlphaComponent(0.20)
+      } else {
+        color = .white.withAlphaComponent(0.12)
+      }
+      color.setFill()
+      NSBezierPath(roundedRect: bounds.insetBy(dx: 1, dy: 1), xRadius: 7, yRadius: 7).fill()
+    }
+    switch tool {
+    case .color(let rgb):
+      if selected {
+        c.setStrokeColor(CGColor(gray: 1, alpha: 0.92))
+        c.setLineWidth(1.5)
+        c.strokeEllipse(in: CGRect(x: mid.x - 9.5, y: mid.y - 9.5, width: 19, height: 19))
+      }
+      c.setFillColor(srgb(rgb))
+      let circle = CGRect(x: mid.x - 7, y: mid.y - 7, width: 14, height: 14)
+      c.fillEllipse(in: circle)
+      c.setStrokeColor(CGColor(gray: 1, alpha: 0.35))
+      c.setLineWidth(0.65)
+      c.strokeEllipse(in: circle)
+    case .width:
+      c.setFillColor(CGColor(gray: 1, alpha: 1))
+      let r = 1.3 + lineWidth / 2
+      c.fillEllipse(in: CGRect(x: mid.x - r, y: mid.y - r, width: r * 2, height: r * 2))
+    case .finish:
+      let style: [NSAttributedString.Key: Any] = [
+        .font: NSFont.systemFont(ofSize: 13, weight: .semibold), .foregroundColor: NSColor.white,
+      ]
+      let title = "完成" as NSString
+      let size = title.size(withAttributes: style)
+      title.draw(
+        at: CGPoint(x: mid.x - size.width / 2, y: mid.y - size.height / 2), withAttributes: style)
+    default:
+      if let symbol,
+        let img = NSImage(systemSymbolName: symbol, accessibilityDescription: toolTip)?
+          .withSymbolConfiguration(
+            .init(pointSize: 14, weight: .medium).applying(.init(paletteColors: [.white])))
+      {
+        let size = img.size
+        img.draw(
+          in: NSRect(
+            x: mid.x - size.width / 2, y: mid.y - size.height / 2, width: size.width,
+            height: size.height),
+          from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+      }
+    }
+    c.restoreGState()
+  }
+}
+
+final class CaptureToolbar: NSView {
+  var onAction: (Tool) -> Void = { _ in }
+  private var buttons: [ToolButton] = []
+  private var dividers: [NSView] = []
+  override var isFlipped: Bool { true }
+  init(inkRGB: UInt32) {
+    super.init(frame: .zero)
+    wantsLayer = true
+    layer?.backgroundColor = srgb(0x171a23, alpha: 0.975)
+    layer?.cornerRadius = 12
+    layer?.borderColor = CGColor(gray: 1, alpha: 0.20)
+    layer?.borderWidth = 0.75
+    layer?.shadowColor = CGColor(gray: 0, alpha: 0.5)
+    layer?.shadowOpacity = 0.8
+    layer?.shadowRadius = 9
+    layer?.shadowOffset = CGSize(width: 0, height: -2)
+    appearance = NSAppearance(named: .darkAqua)
+    func add(_ tool: Tool, _ icon: String?, _ text: String, _ w: CGFloat = 32) {
+      let button = ToolButton(frame: NSRect(x: 0, y: 5, width: w, height: 32))
+      button.tool = tool
+      button.symbol = icon
+      button.toolTip = text
+      button.setAccessibilityLabel(text)
+      button.isBordered = false
+      button.target = self
+      button.action = #selector(pressed(_:))
+      button.setButtonType(.momentaryChange)
+      button.focusRingType = .none
+      addSubview(button)
+      buttons.append(button)
+    }
+    add(.select, "cursorarrow", "移动或调整选区  V")
+    add(.rectangle, "rectangle", "矩形  R")
+    add(.pen, "pencil", "画笔  B")
+    for (i, c) in palette.enumerated() {
+      add(.color(c), nil, ["红色", "黄色", "绿色", "蓝色", "白色", "黑色"][i], 24)
+    }
+    if !palette.contains(inkRGB) {
+      add(.color(inkRGB), nil, "自定义标注色", 24)
+    }
+    add(.width, nil, "切换笔画粗细")
+    add(.undo, "arrow.uturn.backward", "撤销  ⌘Z")
+    add(.redo, "arrow.uturn.forward", "重做  ⇧⌘Z")
+    add(.reset, "viewfinder", "重新框选  N")
+    add(.cancel, "xmark", "取消  Esc")
+    add(.finish, nil, "保存并复制路径  ↩", 58)
+    for _ in 0..<3 {
+      let v = NSView(frame: CGRect(x: 0, y: 12, width: 1, height: 18))
+      v.wantsLayer = true
+      v.layer?.backgroundColor = CGColor(gray: 1, alpha: 0.18)
+      addSubview(v)
+      dividers.append(v)
+    }
+  }
+  required init?(coder: NSCoder) { fatalError() }
+  @objc private func pressed(_ button: ToolButton) { onAction(button.tool) }
+  func refresh(_ s: LumaState) {
+    var x: CGFloat = 6
+    var i = 0
+    for divider in dividers { divider.isHidden = true }
+    for b in buttons {
+      b.isHidden = false
+      switch b.tool {
+      case .select: b.selected = s.mode == DrawMode.select
+      case .rectangle: b.selected = s.mode == DrawMode.rectangle
+      case .pen: b.selected = s.mode == DrawMode.pen
+      case .width:
+        b.isHidden = s.mode == DrawMode.select
+        b.lineWidth = s.width
+        b.toolTip = "当前 \(s.width.formatted()) pt，点按切换粗细"
+      case .color(let c):
+        b.isHidden = s.mode == DrawMode.select
+        b.selected = c == s.rgb
+      case .undo: b.isEnabled = s.count > 0
+      case .redo: b.isEnabled = s.redo != 0
+      default: break
+      }
+      if b.isHidden { continue }
+      if b.tool == .color(palette[0]) || b.tool == .undo || b.tool == .cancel {
+        dividers[i].isHidden = false
+        dividers[i].setFrameOrigin(CGPoint(x: x + 5, y: 12))
+        i += 1
+        x += 11
+      }
+      b.setFrameOrigin(CGPoint(x: x, y: 5))
+      x += b.frame.width
+      b.needsDisplay = true
+    }
+    setFrameSize(NSSize(width: x + 6, height: 42))
+  }
+}

@@ -1,0 +1,17 @@
+/.toolchain/
+/target/
+/build/
+.env
+.env.*
+!.env.example
+*.p8
+*.p12
+*.pfx
+*.pem
+*.key
+*.provisionprofile
+*.mobileprovision
+.DS_Store
+*.xcuserstate
+.vscode/
+.idea/

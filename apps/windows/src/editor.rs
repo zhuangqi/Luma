@@ -1,0 +1,411 @@
+use crate::{graphics::*, settings::Colors};
+use luma_core::{Mode, Point, Session, DRAW, MOVE};
+use std::ptr::null;
+use windows_sys::Win32::{
+    Foundation::*,
+    Graphics::Gdi::*,
+    UI::{HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+};
+
+const COLORS: [u32; 6] = [0xff514c, 0xffcd31, 0x26d990, 0x3095ff, 0xffffff, 0x172032];
+const WIDTHS: [f64; 4] = [1.5, 3., 6., 10.];
+#[derive(PartialEq, Clone, Copy)]
+enum Tool {
+    Select,
+    Pen,
+    Rectangle,
+    Color(u32),
+    Width,
+    Undo,
+    Redo,
+    Reset,
+    Cancel,
+    Finish,
+}
+pub enum Decision {
+    Keep,
+    Close,
+    Save,
+}
+type Button = (Tool, RECT, String);
+pub struct Editor {
+    pub screen: RECT,
+    pub shot: Surface,
+    shaded: Surface,
+    buf: Surface,
+    pub model: Session,
+    colors: Colors,
+    scale: f64,
+    font: Font,
+    hide: bool,
+    drag: bool,
+    drawing_pen: bool,
+}
+
+impl Editor {
+    pub unsafe fn capture(colors: Colors) -> Option<Self> {
+        let mut pt = POINT::default();
+        GetCursorPos(&mut pt);
+        let monitor = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(monitor, &mut mi) == 0 {
+            return None;
+        }
+        let screen = mi.rcMonitor;
+        let mut dpi = 96;
+        let mut y = 96;
+        GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut y);
+        let scale = dpi.max(96) as f64 / 96.;
+        let shot = Surface::freeze(screen)?;
+        let buf = Surface::new(shot.w, shot.h)?;
+        // Darken once per capture. Reuse this surface for every frame of the gesture.
+        let shaded = Surface::new(shot.w, shot.h)?;
+        if BitBlt(shaded.dc, 0, 0, shot.w, shot.h, shot.dc, 0, 0, SRCCOPY) == 0 {
+            return None;
+        }
+        dim(shaded.dc, shot.w, shot.h);
+
+        let mut model = Session::new(shot.w as f64, shot.h as f64, scale);
+        model.rgb = colors.ink;
+        let font = Font::new((13. * scale).round() as i32, 500);
+        Some(Self {
+            screen,
+            shot,
+            shaded,
+            buf,
+            model,
+            colors,
+            scale,
+            font,
+            hide: false,
+            drag: false,
+            drawing_pen: false,
+        })
+    }
+    fn px(&self, x: i32) -> i32 {
+        (x as f64 * self.scale).round() as i32
+    }
+    fn buttons(&self) -> Vec<Button> {
+        let s = &self.model;
+        let a = s.area;
+        if !a.valid() || self.hide || (!s.idle() && s.mode == Mode::Select) {
+            return vec![];
+        }
+        let mut items = vec![
+            (Tool::Select, 50, "选区".into()),
+            (Tool::Rectangle, 50, "矩形".into()),
+            (Tool::Pen, 50, "画笔".into()),
+        ];
+        if s.mode != Mode::Select {
+            for rgb in COLORS {
+                items.push((Tool::Color(rgb), 24, "".into()));
+            }
+            if !COLORS.contains(&self.colors.ink) {
+                items.push((Tool::Color(self.colors.ink), 24, String::new()));
+            }
+            items.push((Tool::Width, 50, format!("{} px", s.width)));
+        }
+        items.extend([
+            (Tool::Undo, 46, "撤销".into()),
+            (Tool::Redo, 46, "重做".into()),
+            (Tool::Reset, 46, "重选".into()),
+            (Tool::Cancel, 46, "取消".into()),
+            (Tool::Finish, 57, "完成".into()),
+        ]);
+        let width: i32 = items.iter().map(|(_, w, _)| self.px(*w)).sum();
+        let h = self.px(32);
+        let margin = self.px(12);
+        let mut x = (a.right() as i32 - width)
+            .min(self.shot.w - width - margin)
+            .max(margin);
+        let mut y = a.bottom() as i32 + margin;
+        if y + h + margin > self.shot.h {
+            y = a.y as i32 - h - margin;
+        }
+        if y < margin {
+            y = (a.bottom() as i32 - h - margin).max(margin);
+        }
+        items
+            .into_iter()
+            .map(|(tool, w, t)| {
+                let r = rect(x, y, self.px(w), h);
+                x = r.right;
+                (tool, r, t)
+            })
+            .collect()
+    }
+    fn tool(&mut self, t: Tool) -> Decision {
+        let s = &mut self.model;
+        if t == Tool::Cancel {
+            return Decision::Close;
+        }
+        if self.drag {
+            return Decision::Keep;
+        }
+        match t {
+            Tool::Select => s.mode = Mode::Select,
+            Tool::Pen if s.area.valid() => s.mode = Mode::Pen,
+            Tool::Rectangle if s.area.valid() => s.mode = Mode::Rectangle,
+            Tool::Color(rgb) => s.rgb = rgb,
+            Tool::Width => {
+                s.width = WIDTHS
+                    [(WIDTHS.iter().position(|w| *w == s.width).unwrap_or(0) + 1) % WIDTHS.len()]
+            }
+            Tool::Undo => s.undo(),
+            Tool::Redo => s.redo(),
+            Tool::Reset => {
+                s.clear();
+                self.hide = false;
+            }
+            Tool::Finish if s.area.valid() => return Decision::Save,
+            _ => {}
+        }
+        Decision::Keep
+    }
+    pub unsafe fn paint(&self, output: HDC, dirty: RECT) {
+        let s = &self.model;
+        let a = s.area;
+        let dc = self.buf.dc;
+        let w = self.buf.w;
+        let h = self.buf.h;
+        let saved = SaveDC(dc);
+        let (x0, y0, dw, dh) = (
+            dirty.left,
+            dirty.top,
+            dirty.right - dirty.left,
+            dirty.bottom - dirty.top,
+        );
+        IntersectClipRect(dc, x0, y0, dirty.right, dirty.bottom);
+        BitBlt(dc, x0, y0, dw, dh, self.shaded.dc, x0, y0, SRCCOPY);
+        if a.valid() {
+            let border = self.colors.border;
+            let luminance =
+                299 * (border >> 16) + 587 * ((border >> 8) & 255) + 114 * (border & 255);
+            let edge = if luminance >= 140_000 {
+                0x333337
+            } else {
+                0xf3f3f3
+            };
+            let (x, y, r, b) = (a.x as i32, a.y as i32, a.right() as i32, a.bottom() as i32);
+            let id = SaveDC(dc);
+            IntersectClipRect(dc, x, y, r, b);
+            BitBlt(dc, x0, y0, dw, dh, self.shot.dc, x0, y0, SRCCOPY);
+            draw_ink(dc, &s.strokes, 0., 0.);
+            RestoreDC(dc, id);
+            let line = self.px(1).max(1);
+            let outline = |extra: i32, color: u32| {
+                let t = line + extra * 2;
+                let d = line / 2 + extra;
+                let (left, top, right, bottom) = (
+                    x - d,
+                    y - d,
+                    r - line - extra + line / 2,
+                    b - line - extra + line / 2,
+                );
+                for region in [
+                    rect(left, top, right - left + t, t),
+                    rect(left, bottom, right - left + t, t),
+                    rect(left, top, t, bottom - top + t),
+                    rect(right, top, t, bottom - top + t),
+                ] {
+                    fill(dc, region, color);
+                }
+            };
+            outline(1, edge);
+            outline(0, border);
+            if s.idle() {
+                for x1 in [x, (x + r) / 2, r] {
+                    for y1 in [y, (y + b) / 2, b] {
+                        if x1 == (x + r) / 2 && y1 == (y + b) / 2 {
+                            continue;
+                        }
+                        let radius = self.px(3) + 1;
+                        rounded(
+                            dc,
+                            rect(x1 - radius, y1 - radius, 2 * radius, 2 * radius),
+                            edge,
+                            radius,
+                        );
+                        rounded(
+                            dc,
+                            rect(
+                                x1 - radius + 1,
+                                y1 - radius + 1,
+                                2 * radius - 2,
+                                2 * radius - 2,
+                            ),
+                            border,
+                            radius,
+                        );
+                    }
+                }
+            }
+            if !self.hide && (s.idle() || s.mode == Mode::Select) {
+                let l = x.min(w - self.px(145)).max(0);
+                let top = if y > self.px(40) {
+                    y - self.px(37)
+                } else {
+                    y + self.px(9)
+                };
+                let badge = rect(l, top, self.px(139), self.px(27));
+                rounded(dc, badge, 0x121622, self.px(6));
+                label(
+                    dc,
+                    &self.font,
+                    &format!("{} × {} px", r - x, b - y),
+                    badge,
+                    0xffffff,
+                    DT_CENTER,
+                );
+            }
+        } else {
+            let hint = rect((w - self.px(320)) / 2, h / 5, self.px(320), self.px(34));
+            rounded(dc, hint, 0x151722, self.px(9));
+            label(
+                dc,
+                &self.font,
+                "拖动框选   ·   Ctrl+A 全屏   ·   Esc 取消",
+                hint,
+                0xffffff,
+                DT_CENTER,
+            );
+        }
+        let tools = self.buttons();
+        if let (Some(first), Some(last)) = (tools.first(), tools.last()) {
+            let pad = self.px(5);
+            let bar = RECT {
+                left: first.1.left - pad,
+                top: first.1.top - pad,
+                right: last.1.right + pad,
+                bottom: last.1.bottom + pad,
+            };
+            rounded(dc, bar, 0x161922, self.px(11));
+            for (t, mut r, text) in tools {
+                r.left += self.px(1);
+                r.right -= self.px(1);
+                if let Tool::Color(rgb) = t {
+                    let mid = (r.left + r.right) / 2;
+                    let cy = (r.top + r.bottom) / 2;
+                    if rgb == s.rgb {
+                        let q = self.px(10);
+                        rounded(dc, rect(mid - q, cy - q, q * 2, q * 2), 0xf5f6fb, q);
+                        rounded(
+                            dc,
+                            rect(mid - q + 2, cy - q + 2, q * 2 - 4, q * 2 - 4),
+                            0x151722,
+                            q,
+                        );
+                    }
+                    let q = self.px(7);
+                    rounded(dc, rect(mid - q, cy - q, q * 2, q * 2), rgb, q);
+                    continue;
+                }
+                if t == Tool::Finish {
+                    rounded(dc, r, 0x226fef, self.px(7));
+                }
+                if (t == Tool::Pen && s.mode == Mode::Pen)
+                    || (t == Tool::Rectangle && s.mode == Mode::Rectangle)
+                    || (t == Tool::Select && s.mode == Mode::Select)
+                {
+                    rounded(dc, r, 0x364152, self.px(7));
+                }
+                let muted =
+                    (t == Tool::Undo && s.strokes.is_empty()) || (t == Tool::Redo && !s.can_redo());
+                label(
+                    dc,
+                    &self.font,
+                    &text,
+                    r,
+                    if muted { 0x757b89 } else { 0xffffff },
+                    DT_CENTER,
+                );
+            }
+        }
+        RestoreDC(dc, saved);
+        BitBlt(output, x0, y0, dw, dh, dc, x0, y0, SRCCOPY);
+    }
+    pub unsafe fn event(&mut self, hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Decision {
+        let p = Point::new(l as i16 as f64, (l >> 16) as i16 as f64);
+        let mut result = Decision::Keep;
+        match msg {
+            WM_RBUTTONDOWN | WM_CLOSE | WM_DISPLAYCHANGE | WM_CANCELMODE => return Decision::Close,
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+                let button = self.buttons().into_iter().find(|(_, r, _)| {
+                    p.x >= r.left as f64
+                        && p.x < r.right as f64
+                        && p.y >= r.top as f64
+                        && p.y < r.bottom as f64
+                });
+                if let Some((t, _, _)) = button {
+                    result = self.tool(t);
+                } else if msg == WM_LBUTTONDBLCLK
+                    && (self.model.hit(p) == MOVE
+                        || (self.model.hit(p) == DRAW && self.model.mode == Mode::Rectangle))
+                {
+                    return Decision::Save;
+                } else {
+                    self.drag = true;
+                    self.drawing_pen = self.model.mode == Mode::Pen && self.model.hit(p) == DRAW;
+                    SetCapture(hwnd);
+                    self.model.down(p);
+                }
+            }
+            WM_MOUSEMOVE if self.drag => {
+                // A spline can change its previous segment as a new point arrives.
+                // Restrict redraws to the tail of the active stroke during long pen drags.
+                if self.drawing_pen && !self.model.idle() {
+                    let mut bounds = rect(p.x as i32, p.y as i32, 1, 1);
+                    if let Some(stroke) = self.model.strokes.last() {
+                        for q in stroke.points.iter().rev().take(4) {
+                            bounds.left = bounds.left.min(q.x as i32);
+                            bounds.top = bounds.top.min(q.y as i32);
+                            bounds.right = bounds.right.max(q.x as i32 + 1);
+                            bounds.bottom = bounds.bottom.max(q.y as i32 + 1);
+                        }
+                        let pad = (stroke.width as i32 + 4)
+                            + ((bounds.right - bounds.left).max(bounds.bottom - bounds.top)) / 3;
+                        bounds.left -= pad;
+                        bounds.top -= pad;
+                        bounds.right += pad;
+                        bounds.bottom += pad;
+                    }
+                    self.model.drag(p);
+                    InvalidateRect(hwnd, &bounds, 0);
+                    return Decision::Keep;
+                }
+                self.model.drag(p);
+            }
+            WM_LBUTTONUP if self.drag => {
+                self.drag = false;
+                self.model.up(p);
+                ReleaseCapture();
+            }
+            WM_CAPTURECHANGED if self.drag => return Decision::Close,
+            WM_KEYDOWN | WM_SYSKEYDOWN => {
+                let ctrl = GetKeyState(VK_CONTROL as i32) < 0;
+                let shift = GetKeyState(VK_SHIFT as i32) < 0;
+                match w as u16 {
+                    VK_ESCAPE => return Decision::Close,
+                    VK_RETURN => result = self.tool(Tool::Finish),
+                    VK_C if ctrl => result = self.tool(Tool::Finish),
+                    VK_Z if ctrl && shift => self.model.redo(),
+                    VK_Z if ctrl => self.model.undo(),
+                    VK_Y if ctrl => self.model.redo(),
+                    VK_A if ctrl => self.model.all(),
+                    VK_B => result = self.tool(Tool::Pen),
+                    VK_V => result = self.tool(Tool::Select),
+                    VK_R => result = self.tool(Tool::Rectangle),
+                    VK_N => result = self.tool(Tool::Reset),
+                    VK_TAB if self.model.area.valid() => self.hide = !self.hide,
+                    _ => return Decision::Keep,
+                }
+            }
+            _ => return Decision::Keep,
+        }
+        InvalidateRect(hwnd, null(), 0);
+        result
+    }
+}

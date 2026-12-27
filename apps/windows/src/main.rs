@@ -1,0 +1,19 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+#[cfg(windows)]
+mod editor;
+#[cfg(windows)]
+mod graphics;
+#[cfg(windows)]
+mod host;
+#[cfg(windows)]
+mod settings;
+#[cfg(windows)]
+mod windows_io;
+#[cfg(windows)]
+fn main() {
+    unsafe { host::run() }
+}
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("Build the native Luma host on Windows.");
+}
