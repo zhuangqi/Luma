@@ -121,6 +121,14 @@ impl Drop for Surface {
 
 pub struct Font(pub HFONT);
 impl Font {
+    pub unsafe fn measure(&self, dc: HDC, text: &str) -> SIZE {
+        let old = SelectObject(dc, self.0);
+        let mut size = SIZE::default();
+        let chars = wide(text);
+        GetTextExtentPoint32W(dc, chars.as_ptr(), (chars.len() - 1) as i32, &mut size);
+        SelectObject(dc, old);
+        size
+    }
     pub unsafe fn new(px: i32, weight: i32) -> Self {
         Self(CreateFontW(
             -px,
@@ -182,6 +190,26 @@ pub unsafe fn rounded(dc: HDC, r: RECT, color: u32, radius: i32) {
     SelectObject(dc, old);
     DeleteObject(brush);
 }
+// Draw small indicators independent of the glyphs available in the UI font.
+pub unsafe fn indicator(dc: HDC, points: [(i32, i32); 3], width: i32, color: u32) {
+    let points = points.map(|(x, y)| POINT { x, y });
+    let pen = CreatePen(PS_SOLID, width, bgr(color));
+    let prior = SelectObject(dc, pen);
+    Polyline(dc, points.as_ptr(), points.len() as i32);
+    SelectObject(dc, prior);
+    DeleteObject(pen);
+}
+
+pub unsafe fn chevron(dc: HDC, x: i32, y: i32, radius: i32, color: u32) {
+    let top = y - radius / 2;
+    indicator(
+        dc,
+        [(x - radius, top), (x, top + radius), (x + radius, top)],
+        (radius + 1) / 2,
+        color,
+    );
+}
+
 pub unsafe fn draw_ink(dc: HDC, marks: &[Stroke], dx: f32, dy: f32) -> bool {
     if marks.is_empty() {
         return true;

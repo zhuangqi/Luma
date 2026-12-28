@@ -1,4 +1,6 @@
 SHELL := /bin/bash
+export MACOSX_DEPLOYMENT_TARGET := 14.0
+export CLANG_MODULE_CACHE_PATH := $(CURDIR)/build/ModuleCache
 TOOLROOT := $(CURDIR)/.toolchain
 ifneq ($(wildcard $(TOOLROOT)/cargo/bin/cargo),)
 export RUSTUP_HOME := $(TOOLROOT)/rustup
@@ -16,14 +18,14 @@ endif
 ARCH := $(shell uname -m)
 APP := build/Luma.app
 BIN := $(APP)/Contents/MacOS/Luma
-RUST_SRC := $(shell find crates/luma-core/src -name '*.rs')
+RUST_SRC := $(shell find crates -name '*.rs')
 SWIFT_SRC := $(wildcard apps/macos/Sources/*.swift)
 SWIFT_FLAGS := -swift-version 5 -target $(ARCH)-apple-macosx14.0 -O -whole-module-optimization -import-objc-header crates/luma-core/include/luma.h
-.PHONY: all macos run test ui-test core-test windows format
+.PHONY: all macos run test ui-test core-test transfer-test windows format
 all: macos
 macos: $(BIN)
 
-target/release/libluma_core.a: $(RUST_SRC) Cargo.toml Cargo.lock crates/luma-core/Cargo.toml
+target/release/libluma_core.a: $(RUST_SRC) Cargo.toml Cargo.lock crates/luma-core/Cargo.toml crates/luma-transfer/Cargo.toml
 	env cargo build --release --locked -p luma-core
 
 build/Luma.icns build/Luma.ico: scripts/Icon.swift assets/Luma.png
@@ -39,6 +41,9 @@ run: macos
 
 core-test:
 	env cargo test --locked --workspace
+
+transfer-test:
+	env cargo test --locked -p luma-transfer -- --include-ignored --nocapture
 
 build/Check: $(SWIFT_SRC) apps/macos/Tests/Verify.swift crates/luma-core/include/luma.h target/release/libluma_core.a build/Luma.icns
 	xcrun swiftc $(filter-out -O -whole-module-optimization,$(SWIFT_FLAGS)) $(filter-out apps/macos/Sources/Entry.swift,$(SWIFT_SRC)) apps/macos/Tests/Verify.swift target/release/libluma_core.a -o build/Check

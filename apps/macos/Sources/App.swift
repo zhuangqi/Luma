@@ -20,7 +20,7 @@ enum AppActivity {
 @MainActor
 final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
   private let prefs = Preferences()
-  private let key = HotKey()
+  private let keys = ShortcutBindings()
   private var status: NSStatusItem!
   private var preferences: NSWindow?
   private var settingsShortcut: Any?
@@ -33,8 +33,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
   private var cleanupWork: Progress?
   private let io = DispatchQueue(label: "app.luma.capture.io", qos: .userInitiated)
   private var lastURL: URL?
-  private var captureItem: NSMenuItem!
-  private var copyItem: NSMenuItem!
+  private let drop = QuickDrop()
 
   func applicationDidFinishLaunching(_ n: Notification) {
     if let name = Bundle.main.object(forInfoDictionaryKey: "CFBundleIconFile") as? String,
@@ -47,21 +46,37 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     prefs.checkAccess = { [weak self] in self?.checkAccess() }
     prefs.openPrivacy = { [weak self] in self?.openPrivacy() }
     prefs.restart = { [weak self] in self?.restart() }
-    prefs.saveShortcut = { [weak self] s in
-      guard let self, self.key.register(s) else { return false }
-      self.captureItem.title = "开始截图    " + s.description
-      return true
+    prefs.openInbox = { [weak self] in self?.inbox() }
+    prefs.saveShortcut = { [weak self] action, shortcut in
+      self?.keys.register(shortcut, for: action) ?? false
     }
+    prefs.onFeaturesChanged = { [weak self] in self?.updateFeatures() }
     prefs.onRetention = { [weak self] in self?.sweep() }
-    key.trigger = { [weak self] in
-      guard let self else { return }
-      if self.prefs.recording { self.prefs.stopRecording() } else { self.start() }
+    keys.trigger = { [weak self] action in
+      guard let self, let shortcut = self.prefs.activeShortcut(action) else { return }
+      if let target = self.prefs.recordingAction {
+        self.prefs.stopRecording()
+        self.prefs.setShortcut(shortcut, for: target)
+        return
+      }
+      switch action {
+      case .capture: self.start()
+      case .panel: self.showDrop()
+      case .direct: self.drop.sendClipboard()
+      }
     }
     setupMenu()
-    if !key.register(prefs.shortcut) {
-      prefs.error = "快捷键 \(prefs.shortcut.description) 已被占用，请点按快捷键重新录制。"
-      captureItem.title = "开始截图"
+    drop.latest = { [weak self] in
+      guard let self, self.prefs.captureEnabled else { return nil }
+      return self.lastURL
     }
+    drop.available = { [weak self] in
+      guard let self else { return false }
+      return self.prefs.transferEnabled && self.activity == .idle && self.overlay.isEmpty
+        && !self.prefs.recording && NSApp.modalWindow == nil
+        && self.preferences?.attachedSheet == nil
+    }
+    updateFeatures()
     NSWorkspace.shared.notificationCenter.addObserver(
       self, selector: #selector(wake), name: NSWorkspace.didWakeNotification, object: nil)
     NSWorkspace.shared.notificationCenter.addObserver(
@@ -70,9 +85,13 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     NotificationCenter.default.addObserver(
       self, selector: #selector(screensChanged),
       name: NSApplication.didChangeScreenParametersNotification, object: nil)
-    sweep()
     let first = !UserDefaults.standard.bool(forKey: "welcomed")
-    if first || !prefs.error.isEmpty || CommandLine.arguments.contains("--settings") {
+    if let conflict = ShortcutAction.allCases.first(where: { prefs.conflicts.contains($0) }) {
+      prefs.page = conflict == .capture ? .capture : .transfer
+    } else if CommandLine.arguments.contains("--settings") && prefs.captureEnabled {
+      prefs.page = .capture
+    }
+    if first || !prefs.conflicts.isEmpty || CommandLine.arguments.contains("--settings") {
       showSettings()
       UserDefaults.standard.set(true, forKey: "welcomed")
     }
@@ -84,8 +103,15 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
   func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
     activity.requestTermination()
   }
+  func applicationWillTerminate(_ notification: Notification) {
+    keys.unregisterAll()
+    drop.stop()
+  }
   func applicationDidBecomeActive(_ n: Notification) {
-    if preferences?.isVisible == true { prefs.access.refresh() }
+    if preferences?.isVisible == true {
+      prefs.refreshLogin()
+      if prefs.captureEnabled { prefs.access.refresh() }
+    }
   }
   func applicationDidResignActive(_ n: Notification) {
     if !overlay.isEmpty { dismiss(restoreFocus: false) }
@@ -101,30 +127,75 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
   }
   func windowDidResignKey(_ n: Notification) { prefs.stopRecording() }
 
+  private var lastCaptureEnabled: Bool?
+  private func updateFeatures() {
+    prefs.conflicts = keys.update(prefs.requestedShortcuts)
+    drop.configure(
+      enabled: prefs.transferEnabled, edge: prefs.edgeEnabled,
+      directShortcut: prefs.activeShortcut(.direct), captureEnabled: prefs.captureEnabled)
+    updateMenu()
+    if lastCaptureEnabled != prefs.captureEnabled {
+      lastCaptureEnabled = prefs.captureEnabled
+      if prefs.captureEnabled, preferences?.isVisible == true { prefs.access.refresh() }
+      sweep()
+    }
+  }
+
+  private func updateMenu() {
+    status.menu = Self.makeStatusMenu(prefs, target: self, hasScreenshot: lastURL != nil)
+  }
+
+  static func makeStatusMenu(_ prefs: Preferences, target: AnyObject, hasScreenshot: Bool) -> NSMenu
+  {
+    let menu = NSMenu()
+    @discardableResult func item(
+      _ text: String, _ symbol: String, _ action: Selector,
+      key: Shortcut? = nil, command: String = "", in parent: NSMenu
+    ) -> NSMenuItem {
+      let i = NSMenuItem(title: text, action: action, keyEquivalent: key?.menuKey ?? command)
+      if let key { i.keyEquivalentModifierMask = key.menuFlags }
+      i.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+      i.target = target
+      parent.addItem(i)
+      return i
+    }
+    if prefs.captureEnabled {
+      item(
+        "开始截图", "viewfinder", #selector(menuCapture), key: prefs.activeShortcut(.capture), in: menu)
+    }
+    if prefs.transferEnabled {
+      item("局域网快传", "paperplane", #selector(showDrop), key: prefs.activeShortcut(.panel), in: menu)
+    }
+    if prefs.captureEnabled || prefs.transferEnabled {
+      menu.addItem(.separator())
+      if prefs.captureEnabled && hasScreenshot {
+        item("复制上次截图路径", "doc.on.clipboard", #selector(copyLast), in: menu)
+      }
+      if prefs.captureEnabled && prefs.transferEnabled {
+        let folders = NSMenu(title: "打开文件夹")
+        item("截图文件夹", "viewfinder", #selector(showFolder), in: folders)
+        item("快传接收文件夹", "tray.and.arrow.down", #selector(inbox), in: folders)
+        let parent = NSMenuItem(title: folders.title, action: nil, keyEquivalent: "")
+        parent.image = NSImage(systemSymbolName: "folder", accessibilityDescription: nil)
+        parent.submenu = folders
+        menu.addItem(parent)
+      } else {
+        item(
+          "打开文件夹", "folder", prefs.captureEnabled ? #selector(showFolder) : #selector(inbox),
+          in: menu)
+      }
+      menu.addItem(.separator())
+    }
+    item("设置…", "gearshape", #selector(showSettings), command: ",", in: menu)
+    item("退出 Luma", "power", #selector(quit), command: "q", in: menu)
+    return menu
+  }
+
   private func setupMenu() {
     status = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     status.button?.image = lumaMenuIcon() ?? NSApp.applicationIconImage
     status.button?.toolTip = "Luma"
     status.button?.setAccessibilityLabel("Luma")
-    let menu = NSMenu()
-    func item(_ text: String, _ symbol: String, _ action: Selector, _ shortcut: String = "")
-      -> NSMenuItem
-    {
-      let i = NSMenuItem(title: text, action: action, keyEquivalent: shortcut)
-      i.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
-      i.target = self
-      menu.addItem(i)
-      return i
-    }
-    captureItem = item(
-      "开始截图    " + prefs.shortcut.description, "viewfinder", #selector(menuCapture))
-    copyItem = item("复制上次截图路径", "doc.on.clipboard", #selector(copyLast))
-    copyItem.isHidden = true
-    _ = item("打开截图文件夹", "folder", #selector(showFolder))
-    menu.addItem(.separator())
-    _ = item("设置…", "gearshape", #selector(showSettings), ",")
-    _ = item("退出 Luma", "power", #selector(quit), "q")
-    status.menu = menu
     let main = NSMenu()
     let appMenu = NSMenu()
     appMenu.addItem(
@@ -145,12 +216,16 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     NSApp.mainMenu = main
   }
   @objc private func quit() { NSApp.terminate(nil) }
+  @objc private func showDrop() { drop.show() }
+  @objc private func inbox() { drop.openInbox() }
   @objc private func menuCapture() {
     DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in self?.start() }
   }
   @objc private func copyLast() {
+    guard prefs.captureEnabled else { return }
     guard let lastURL, FileManager.default.fileExists(atPath: lastURL.path) else {
-      copyItem.isHidden = true
+      self.lastURL = nil
+      updateMenu()
       toast.show("上次截图已移动或清理", screen: nil)
       return
     }
@@ -158,6 +233,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
   }
   private func copy(_ url: URL, screen: NSScreen?) {
     let copied = Library.copyPath(url)
+    drop.screenshotChange = copied ? NSPasteboard.general.changeCount : nil
     toast.show(copied ? "✓  已复制文件路径    ⌘ V 粘贴" : "已保存，剪贴板暂不可用", screen: screen)
   }
   @objc private func showFolder() {
@@ -169,7 +245,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
   }
   @objc private func showSettings() {
     guard overlay.isEmpty else { return }
-    prefs.access.refresh()
+    prefs.refreshLogin()
+    if prefs.captureEnabled { prefs.access.refresh() }
     if preferences == nil {
       let window = makePreferencesWindow(prefs)
       window.delegate = self
@@ -179,7 +256,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard let self, self.preferences?.isKeyWindow == true,
           self.preferences?.attachedSheet == nil, !self.prefs.recording
         else { return event }
-        return self.key.handleLocal(event) ? nil : event
+        return self.keys.handleLocal(event) ? nil : event
       }
     }
     NSApp.unhideWithoutActivation()
@@ -187,7 +264,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     preferences?.makeKeyAndOrderFront(nil)
   }
   private func checkAccess() {
-    guard activity == .idle, overlay.isEmpty else { return }
+    guard prefs.captureEnabled, activity == .idle, overlay.isEmpty else { return }
     activity = .checkingAccess
     Task {
       defer { activity = .idle }
@@ -213,7 +290,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     guard activity == .idle, overlay.isEmpty, preferences?.attachedSheet == nil else { return }
     activity = .restarting
     prefs.stopRecording()
-    key.unregister()
+    keys.unregisterAll()
+    drop.stop()
     let config = NSWorkspace.OpenConfiguration()
     config.createsNewApplicationInstance = true
     config.arguments = ["--settings"]
@@ -227,13 +305,15 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         NSApp.terminate(nil)
       } catch {
         activity = .idle
-        if !key.register(prefs.shortcut) { prefs.error = "快捷键已被占用，请重新录制。" }
+        updateFeatures()
         alert("未能重启 Luma", error.localizedDescription)
       }
     }
   }
 
   private func handleCaptureError(_ error: Error, title: String) {
+    guard prefs.captureEnabled else { return }
+    prefs.page = .capture
     switch ScreenAccess.Issue(error) {
     case .cancelled: break
     case .denied: showSettings()
@@ -252,13 +332,14 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
   }
 
   private func start() {
-    guard activity == .idle, overlay.isEmpty, NSApp.modalWindow == nil,
+    guard prefs.captureEnabled, activity == .idle, overlay.isEmpty, NSApp.modalWindow == nil,
       preferences?.attachedSheet == nil
     else {
       return
     }
     prefs.stopRecording()
     activity = .capturing
+    drop.hide()
     toast.hide()
     let front = NSWorkspace.shared.frontmostApplication
     previousApp =
@@ -332,7 +413,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let saved = try Library.standard.save(snap.png())
         DispatchQueue.main.async {
           self.lastURL = saved.url
-          self.copyItem.isHidden = false
+          self.updateMenu()
           self.copy(saved.url, screen: NSScreen.screens.first(where: { $0.displayID == displayID }))
           if let quit = self.activity.finishSaving(success: true) {
             NSApp.reply(toApplicationShouldTerminate: quit)
@@ -351,7 +432,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
   }
   @objc private func wake() {
-    if preferences?.isVisible == true { prefs.access.refresh() }
+    if preferences?.isVisible == true {
+      prefs.refreshLogin()
+      if prefs.captureEnabled { prefs.access.refresh() }
+    }
     sweep()
   }
   @objc private func screensChanged() {
@@ -365,7 +449,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     cleanupWork = nil
     let seconds = prefs.seconds
     prefs.cleanupNotice = ""
-    guard seconds > 0 else { return }
+    guard prefs.captureEnabled, seconds > 0 else { return }
     let work = Progress(totalUnitCount: 1)
     cleanupWork = work
     io.async { [weak self] in
@@ -376,7 +460,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         self.cleanupWork = nil
         if result.failures > 0 { self.prefs.cleanupNotice = "部分截图暂时无法移至废纸篓，稍后会重试。" }
         if let url = self.lastURL, !FileManager.default.fileExists(atPath: url.path) {
-          self.copyItem.isHidden = true
+          self.lastURL = nil
+          self.updateMenu()
         }
         if result.next_secs > 0 {
           self.cleanupTimer = Timer.scheduledTimer(

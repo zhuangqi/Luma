@@ -1,15 +1,18 @@
 use crate::{
     dispatch::dispatch,
     editor::{Decision, Editor},
+    quick_drop::{self, DropPanel},
     settings::*,
+    theme::system::{SystemTheme, COLORS_CHANGED},
     windows_io::*,
 };
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     path::PathBuf,
     ptr::{null, null_mut},
     sync::mpsc,
 };
+use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_SINGLETHREADED};
 use windows_sys::Win32::{
     Foundation::*,
     Graphics::{
@@ -29,6 +32,19 @@ const OVERLAY_CLASS: &str = "Luma.Capture.Overlay.1";
 
 thread_local! {
     static APP:RefCell<Option<App>>=const{RefCell::new(None)};
+    static THEME_DIRTY:Cell<bool>=const{Cell::new(false)};
+}
+
+// A control can also be repainted synchronously from a modal message.
+// If the host is busy the native procedure still owns all input and painting.
+pub(crate) fn with_settings<R>(
+    paint: impl FnOnce(&Settings, crate::theme::WindowColors) -> R,
+) -> Option<R> {
+    APP.with(|slot| {
+        let guard = slot.try_borrow().ok()?;
+        let app = guard.as_ref()?;
+        Some(paint(&app.settings, app.theme.colors))
+    })
 }
 
 unsafe fn message(hwnd: HWND, text: &str) {
@@ -46,6 +62,8 @@ fn into_array(dst: &mut [u16], text: &str) {
     }
 }
 struct App {
+    theme: SystemTheme,
+    drop_panel: DropPanel,
     settings: Settings,
     lib: Library,
     overlay: HWND,
@@ -73,7 +91,7 @@ impl App {
             hIcon: self.icon,
             ..Default::default()
         };
-        into_array(&mut data.szTip, "Luma · 截图与标注");
+        into_array(&mut data.szTip, "Luma · 截图与快传");
         if let Some(text) = msg {
             data.uFlags = NIF_INFO;
             into_array(&mut data.szInfoTitle, "Luma");
@@ -82,26 +100,69 @@ impl App {
         }
         Shell_NotifyIconW(cmd, &data) != 0
     }
-    unsafe fn show(&self) {
+    unsafe fn show(&mut self) {
         if self.editor.is_none() {
+            if IsWindowVisible(self.hwnd()) == 0 {
+                self.settings.refresh_login();
+            }
             ShowWindow(self.hwnd(), SW_SHOWNORMAL);
             SetForegroundWindow(self.hwnd());
             InvalidateRect(self.hwnd(), null(), 0);
         }
     }
-    unsafe fn menu(&mut self) {
+    unsafe fn build_menu(&self) -> HMENU {
         let menu = CreatePopupMenu();
-        let item = |id, text: &str| {
-            AppendMenuW(menu, MF_STRING, id as usize, wide(text).as_ptr());
+        let item = |parent, id, text: &str| {
+            AppendMenuW(parent, MF_STRING, id as usize, wide(text).as_ptr());
         };
-        item(START, "开始截图");
-        if self.latest.as_ref().is_some_and(|p| p.is_file()) {
-            item(COPY, "复制上次截图路径");
+        let action = |id, title: &str, slot| {
+            let label = match self.settings.shortcut_label(slot) {
+                Some(key) => format!("{title}\t{}", key.replace(" + ", "+")),
+                None => title.into(),
+            };
+            item(menu, id, &label);
+        };
+        let config = self.settings.config;
+        if config.capture {
+            action(START, "开始截图", Action::Capture);
         }
-        item(FOLDER, "打开截图文件夹");
-        AppendMenuW(menu, MF_SEPARATOR, 0, null());
-        item(SETTINGS, "设置…");
-        item(QUIT, "退出 Luma");
+        if config.transfer {
+            action(quick_drop::OPEN, "局域网快传", Action::Panel);
+        }
+        if config.capture || config.transfer {
+            AppendMenuW(menu, MF_SEPARATOR, 0, null());
+            if config.capture && self.latest.as_ref().is_some_and(|p| p.is_file()) {
+                item(menu, COPY, "复制上次截图路径");
+            }
+            if config.capture && config.transfer {
+                let folders = CreatePopupMenu();
+                item(folders, FOLDER, "截图文件夹");
+                item(folders, quick_drop::INBOX, "快传接收文件夹");
+                AppendMenuW(
+                    menu,
+                    MF_POPUP,
+                    folders as usize,
+                    wide("打开文件夹").as_ptr(),
+                );
+            } else {
+                item(
+                    menu,
+                    if config.capture {
+                        FOLDER
+                    } else {
+                        quick_drop::INBOX
+                    },
+                    "打开文件夹",
+                );
+            }
+            AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        }
+        item(menu, SETTINGS, "设置…");
+        item(menu, QUIT, "退出 Luma");
+        menu
+    }
+    unsafe fn menu(&mut self) {
+        let menu = self.build_menu();
         let mut pt = POINT::default();
         GetCursorPos(&mut pt);
         SetForegroundWindow(self.hwnd());
@@ -133,12 +194,14 @@ impl App {
         }
     }
     unsafe fn start(&mut self) {
-        if self.busy || self.preparing || self.editor.is_some() {
+        if !self.settings.config.capture || self.busy || self.preparing || self.editor.is_some() {
             return;
         }
         let fg = GetForegroundWindow();
         self.previous = if fg == self.hwnd() { null_mut() } else { fg };
-        let visible = IsWindowVisible(self.hwnd()) != 0;
+        let visible =
+            IsWindowVisible(self.hwnd()) != 0 || IsWindowVisible(self.drop_panel.hwnd) != 0;
+        self.drop_panel.hide();
         ShowWindow(self.hwnd(), SW_HIDE);
         if visible {
             self.preparing = true;
@@ -149,6 +212,9 @@ impl App {
     }
     unsafe fn freeze(&mut self) {
         self.preparing = false;
+        if !self.settings.config.capture {
+            return;
+        }
         DwmFlush();
         let Some(editor) = Editor::capture(self.settings.config.colors) else {
             message(
@@ -211,6 +277,9 @@ impl App {
         match result {
             Ok(saved) => {
                 let copied = copy_path(self.hwnd(), &saved.path);
+                if copied {
+                    self.drop_panel.remember_shot();
+                }
                 self.latest = Some(saved.path);
                 let text = if !copied {
                     "已保存。剪贴板暂不可用，可从托盘菜单重新复制。"
@@ -226,11 +295,28 @@ impl App {
         }
     }
     unsafe fn command(&mut self, w: usize) {
-        self.settings.set_unit(w);
+        if self.settings.handle_control(w) {
+            return;
+        }
         match (w & 0xffff) as u32 {
             START => self.start(),
+            quick_drop::OPEN
+                if self.settings.config.transfer && self.editor.is_none() && !self.preparing =>
+            {
+                if let Err(e) = self.drop_panel.show(false) {
+                    message(self.hwnd(), &e.to_string())
+                }
+            }
+            quick_drop::INBOX => {
+                if let Err(e) = self.drop_panel.open_inbox() {
+                    message(self.hwnd(), &e.to_string())
+                }
+            }
             APPLY => match self.settings.apply(&self.lib) {
                 Ok(true) => {
+                    if let Err(e) = self.drop_panel.configure(&self.settings) {
+                        message(self.hwnd(), &e.to_string());
+                    }
                     self.sweep();
                     ShowWindow(self.hwnd(), SW_HIDE);
                 }
@@ -246,10 +332,12 @@ impl App {
                     message(self.hwnd(), "无法打开图片文件夹。");
                 }
             }
-            COPY => {
+            COPY if self.settings.config.capture => {
                 if let Some(path) = &self.latest {
                     if !path.is_file() || !copy_path(self.hwnd(), path) {
                         message(self.hwnd(), "文件已移动或剪贴板不可用。");
+                    } else {
+                        self.drop_panel.remember_shot();
                     }
                 }
             }
@@ -261,11 +349,30 @@ impl App {
         }
     }
     unsafe fn handle(&mut self, h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
+        if h == self.drop_panel.hwnd {
+            return match self.drop_panel.event(
+                msg,
+                w,
+                l,
+                if self.settings.config.capture {
+                    self.latest.as_deref()
+                } else {
+                    None
+                },
+                self.theme.colors,
+            ) {
+                Ok(value) => value,
+                Err(e) => {
+                    self.tray(NIM_MODIFY, Some(&e.to_string()));
+                    Some(0)
+                }
+            };
+        }
         if msg == WM_PAINT {
             let mut ps = PAINTSTRUCT::default();
             let dc = BeginPaint(h, &mut ps);
             if h == self.hwnd() {
-                self.settings.paint(dc);
+                self.settings.paint(dc, self.theme.colors);
             } else if let Some(e) = &self.editor {
                 e.paint(dc, ps.rcPaint);
             }
@@ -306,7 +413,44 @@ impl App {
             return None;
         }
         match msg {
-            WM_HOTKEY if w as i32 == self.settings.hot_id => self.start(),
+            COLORS_CHANGED => {}
+            WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC | WM_CTLCOLORLISTBOX | WM_CTLCOLORBTN
+            | WM_NOTIFY => return self.settings.control_message(msg, w, l, self.theme.colors),
+            quick_drop::UPDATE => {
+                let notice = self.drop_panel.refresh();
+                if !notice.is_empty() {
+                    self.tray(NIM_MODIFY, Some(&notice));
+                }
+            }
+            WM_HOTKEY => {
+                if let Some(action) = self.settings.hot_action(w as i32) {
+                    if self.settings.record_hotkey(action) {
+                        return Some(0);
+                    }
+                    match action {
+                        Action::Capture => self.start(),
+                        Action::Panel => self.command(quick_drop::OPEN as usize),
+                        Action::Direct
+                            if self.editor.is_none()
+                                && !self.preparing
+                                && GetForegroundWindow() != self.hwnd() =>
+                        {
+                            let latest = if self.settings.config.capture {
+                                self.latest.as_deref()
+                            } else {
+                                None
+                            };
+                            if let Err(e) = self.drop_panel.paste(latest) {
+                                self.tray(NIM_MODIFY, Some(&e.to_string()));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            WM_TIMER if w == quick_drop::EDGE && self.editor.is_none() && !self.preparing => {
+                self.drop_panel.check_edge()
+            }
             WM_TIMER if w == PREPARE => {
                 KillTimer(h, w);
                 if self.preparing {
@@ -315,6 +459,7 @@ impl App {
             }
             WM_TIMER if w == EXPIRY => self.sweep(),
             WM_TIMECHANGE => self.sweep(),
+            WM_ENDSESSION if w != 0 => self.drop_panel.stop(),
             WM_POWERBROADCAST if w == 18 => self.sweep(),
             WM_DISPLAYCHANGE => self.close_editor(false),
             WM_CLOSE => {
@@ -339,11 +484,24 @@ impl App {
 }
 
 unsafe extern "system" fn procedure(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    // A modal dialog can dispatch these while APP is already borrowed. The
+    // outer dispatch drains the flag on return, including while in the tray.
+    if matches!(
+        msg,
+        COLORS_CHANGED | WM_THEMECHANGED | WM_SYSCOLORCHANGE | WM_SETTINGCHANGE
+    ) || (msg == WM_SHOWWINDOW && w != 0)
+        || (msg == WM_POWERBROADCAST && w == 18)
+    {
+        THEME_DIRTY.set(true);
+    }
     let result = APP.with(|slot| {
         dispatch(
             slot,
             |app| app.handle(h, msg, w, l),
             |app| {
+                if THEME_DIRTY.replace(false) {
+                    app.theme.refresh(app.settings.hwnd, app.drop_panel.hwnd);
+                }
                 if app.busy {
                     app.saved();
                 }
@@ -415,10 +573,17 @@ unsafe fn init(instance: HINSTANCE, lib: Library) -> Option<App> {
     if overlay.is_null() {
         return None;
     }
+    let theme = SystemTheme::new(h);
     let settings = Settings::new(h, &lib);
+    let mut drop_panel = DropPanel::new(h, instance, icon, Some(procedure), &lib);
+    if let Err(e) = drop_panel.configure(&settings) {
+        message(h, &e.to_string())
+    }
     let taskbar = RegisterWindowMessageW(wide("TaskbarCreated").as_ptr());
     let (tx, rx) = mpsc::channel();
     Some(App {
+        theme,
+        drop_panel,
         settings,
         lib,
         overlay,
@@ -458,6 +623,7 @@ pub unsafe fn run() {
         message(null_mut(), "无法启动绘图组件。");
         return;
     }
+    let winrt = RoInitialize(RO_INIT_SINGLETHREADED).is_ok();
     if let Some(app) = init(GetModuleHandleW(null()), lib) {
         let h = app.hwnd();
         let show = !app.tray(NIM_ADD, None) || app.settings.show_on_launch;
@@ -478,10 +644,11 @@ pub unsafe fn run() {
             DispatchMessageW(&msg);
         }
         APP.with(|slot| {
-            if let Some(app) = slot.borrow_mut().take() {
-                if app.settings.hot_id != 0 {
-                    UnregisterHotKey(h, app.settings.hot_id);
-                }
+            if let Some(mut app) = slot.borrow_mut().take() {
+                app.drop_panel.stop();
+                drop(app.theme);
+                DestroyWindow(app.drop_panel.hwnd);
+                app.settings.release_keys();
                 DestroyWindow(app.overlay);
                 DestroyWindow(h);
             }
@@ -489,8 +656,13 @@ pub unsafe fn run() {
     } else {
         message(null_mut(), "无法创建 Luma 窗口。");
     }
+    if winrt {
+        RoUninitialize();
+    }
     GdiplusShutdown(token);
     if com >= 0 {
         CoUninitialize();
     }
 }
+#[cfg(test)]
+mod tests;

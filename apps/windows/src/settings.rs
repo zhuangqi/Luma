@@ -1,7 +1,12 @@
+mod controls;
+mod shortcuts;
 use crate::{
     graphics::*,
+    theme::WindowColors,
     windows_io::{wide, Library},
 };
+pub use shortcuts::{Action, Config};
+use shortcuts::{Bindings, ACTIONS};
 use std::{
     fs,
     ptr::{null, null_mut},
@@ -9,7 +14,7 @@ use std::{
 use windows_sys::Win32::{
     Foundation::*,
     Graphics::Gdi::*,
-    System::LibraryLoader::GetModuleHandleW,
+    System::{LibraryLoader::GetModuleHandleW, Registry::*},
     UI::{
         Controls::{Dialogs::*, *},
         HiDpi::*,
@@ -24,16 +29,88 @@ pub const FOLDER: u32 = 102;
 pub const SETTINGS: u32 = 103;
 pub const QUIT: u32 = 104;
 pub const COPY: u32 = 105;
-const KEY: u32 = 110;
+pub(super) const KEY: u32 = 110;
 const AMOUNT: u32 = 111;
-const UNITS: u32 = 112;
+pub(super) const UNITS: u32 = 112;
+const UNIT_NAMES: [&str; 4] = ["永不", "分钟后", "小时后", "天后"];
 pub const BORDER_COLOR: u32 = 113;
 pub const INK_COLOR: u32 = 114;
 pub const RESET_COLORS: u32 = 115;
 
+pub(super) const LOGIN: u32 = 116;
+pub(super) const TAB_GENERAL: u32 = 120;
+pub(super) const TAB_CAPTURE: u32 = 121;
+pub(super) const TAB_TRANSFER: u32 = 122;
+pub(super) const CAPTURE_ON: u32 = 123;
+pub(super) const TRANSFER_ON: u32 = 124;
+pub(super) const EDGE_ON: u32 = 125;
+pub(super) const DIRECT_ON: u32 = 126;
+pub(super) const PANEL_KEY: u32 = 127;
+pub(super) const DIRECT_KEY: u32 = 128;
+const INBOX_FOLDER: u32 = crate::quick_drop::INBOX;
+
+fn is_toggle(id: u32) -> bool {
+    matches!(id, LOGIN | CAPTURE_ON | TRANSFER_ON | EDGE_ON | DIRECT_ON)
+}
+fn is_tab(id: u32) -> bool {
+    (TAB_GENERAL..=TAB_TRANSFER).contains(&id)
+}
+fn is_hotkey(id: u32) -> bool {
+    matches!(id, KEY | PANEL_KEY | DIRECT_KEY)
+}
+const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+const RUN_NAME: &str = "Luma.ScreenCapture";
+
+unsafe fn login_registered() -> Result<bool, ()> {
+    let mut bytes = 0;
+    match RegGetValueW(
+        HKEY_CURRENT_USER,
+        wide(RUN_KEY).as_ptr(),
+        wide(RUN_NAME).as_ptr(),
+        RRF_RT_REG_SZ,
+        null_mut(),
+        null_mut(),
+        &mut bytes,
+    ) {
+        ERROR_SUCCESS => Ok(true),
+        ERROR_FILE_NOT_FOUND => Ok(false),
+        _ => Err(()),
+    }
+}
+
+unsafe fn set_login(enabled: bool) -> Result<(), &'static str> {
+    let key = wide(RUN_KEY);
+    let name = wide(RUN_NAME);
+    let status = if enabled {
+        let exe = std::env::current_exe().map_err(|_| "无法获取 Luma 路径。")?;
+        let mut command = std::ffi::OsString::from("\"");
+        command.push(exe);
+        command.push("\"");
+        let data = crate::windows_io::wpath(std::path::Path::new(&command));
+        if data.len() > 260 {
+            return Err("开机启动路径过长，请将 Luma 移到较短的路径。");
+        }
+        RegSetKeyValueW(
+            HKEY_CURRENT_USER,
+            key.as_ptr(),
+            name.as_ptr(),
+            REG_SZ,
+            data.as_ptr().cast(),
+            (data.len() * 2) as u32,
+        )
+    } else {
+        RegDeleteKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr())
+    };
+    if status == ERROR_SUCCESS || (!enabled && status == ERROR_FILE_NOT_FOUND) {
+        Ok(())
+    } else {
+        Err("无法更改开机启动设置，请检查当前用户的注册表权限。")
+    }
+}
+
 // Row origins in logical pixels, shared by the native controls and GDI drawing.
-const ROW: i32 = 68;
-const KEY_ROW: i32 = 20;
+const ROW: i32 = 66;
+const KEY_ROW: i32 = 60;
 const COLORS_ROW: i32 = KEY_ROW + ROW;
 const FOLDER_ROW: i32 = COLORS_ROW + ROW + 14;
 const RETENTION_ROW: i32 = FOLDER_ROW + ROW;
@@ -41,7 +118,7 @@ const FOOTER: i32 = RETENTION_ROW + ROW + 18;
 pub const SETTINGS_WIDTH: i32 = 510;
 pub const SETTINGS_HEIGHT: i32 = FOOTER + 34 + 20;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Colors {
     pub border: u32,
     pub ink: u32,
@@ -55,82 +132,13 @@ impl Default for Colors {
     }
 }
 
-#[derive(Clone, Copy)]
-pub struct Config {
-    pub key: u32,
-    amount: u32,
-    unit: u32,
-    pub colors: Colors,
-}
-impl Default for Config {
-    fn default() -> Self {
-        Self {
-            key: VK_A as u32 | (HOTKEYF_ALT << 8),
-            amount: 7,
-            unit: 0,
-            colors: Colors::default(),
-        }
-    }
-}
-impl Config {
-    fn load(lib: &Library) -> Option<Self> {
-        let txt = fs::read_to_string(lib.private.join("preferences")).ok()?;
-        let mut v = txt.split_whitespace().map(|s| s.parse::<u32>().ok());
-        let c = Self {
-            key: v.next()??,
-            amount: v.next()??,
-            unit: v.next()??,
-            // Earlier releases stored just the shortcut, count and time unit.
-            colors: Colors {
-                border: v
-                    .next()
-                    .flatten()
-                    .filter(|n| *n <= 0xffffff)
-                    .unwrap_or(Colors::default().border),
-                ink: v
-                    .next()
-                    .flatten()
-                    .filter(|n| *n <= 0xffffff)
-                    .unwrap_or(Colors::default().ink),
-            },
-        };
-        (c.valid() && c.amount > 0 && c.amount <= 9999 && c.unit < 4).then_some(c)
-    }
-    fn valid(self) -> bool {
-        let mods = self.mods();
-        let vk = (self.key & 255) as u16;
-        (mods & (MOD_CONTROL | MOD_ALT) != 0)
-            && vk != 0
-            && !(mods == MOD_CONTROL
-                && matches!(vk, VK_C | VK_V | VK_A | VK_X | VK_Z | VK_S | VK_W))
-    }
-    fn mods(self) -> u32 {
-        let flags = self.key >> 8;
-        let mut out = 0;
-        if flags & HOTKEYF_ALT != 0 {
-            out |= MOD_ALT;
-        }
-        if flags & HOTKEYF_SHIFT != 0 {
-            out |= MOD_SHIFT;
-        }
-        if flags & HOTKEYF_CONTROL != 0 {
-            out |= MOD_CONTROL;
-        }
-        out
-    }
-    pub fn ttl(self) -> u64 {
-        self.amount as u64 * [0, 60, 3600, 86400][self.unit as usize]
-    }
-    unsafe fn register(self, hwnd: HWND, id: i32) -> bool {
-        RegisterHotKey(hwnd, id, self.mods() | MOD_NOREPEAT, self.key & 255) != 0
-    }
-}
-
 pub struct Settings {
     pub hwnd: HWND,
     pub config: Config,
     pending_colors: Colors,
-    pub hot_id: i32,
+    login_at_open: Option<bool>,
+    page: u32,
+    bindings: Bindings,
     pub show_on_launch: bool,
     font: Font,
     note: Font,
@@ -141,17 +149,9 @@ impl Settings {
     fn px(&self, n: i32) -> i32 {
         (n * self.dpi as i32 + 48) / 96
     }
-    unsafe fn add(
-        &mut self,
-        id: u32,
-        kind: &str,
-        text: &str,
-        r: [i32; 4],
-        style: u32,
-        ex: u32,
-    ) -> HWND {
+    unsafe fn add(&mut self, id: u32, kind: &str, text: &str, r: [i32; 4], style: u32) -> HWND {
         let h = CreateWindowExW(
-            ex,
+            0,
             wide(kind).as_ptr(),
             wide(text).as_ptr(),
             WS_VISIBLE | WS_TABSTOP | WS_CHILD | style,
@@ -165,40 +165,84 @@ impl Settings {
             null(),
         );
         SendMessageW(h, WM_SETFONT, self.font.0 as usize, 1);
+        if is_hotkey(id) || id == UNITS || is_toggle(id) || is_tab(id) {
+            windows_sys::Win32::UI::Shell::SetWindowSubclass(
+                h,
+                Some(controls::field_proc),
+                id as usize,
+                0,
+            );
+        }
         self.children.push((h, r));
         h
     }
     pub unsafe fn new(hwnd: HWND, lib: &Library) -> Self {
-        let loaded = Config::load(lib);
-        let config = loaded.unwrap_or_default();
+        let (config, loaded) = Config::load(lib);
         let dpi = GetDpiForWindow(hwnd).max(96);
-        let registered = config.register(hwnd, 1);
+        let bindings = Bindings::default().prepare(hwnd, Config::default(), config);
+        let conflict = bindings.conflict(config);
         let mut s = Self {
             hwnd,
             config,
             pending_colors: config.colors,
-            hot_id: if registered { 1 } else { 0 },
-            show_on_launch: !registered || loaded.is_none(),
+            login_at_open: None,
+            page: TAB_GENERAL,
+            bindings,
+            show_on_launch: conflict.is_some() || !loaded,
             dpi,
             font: Font::new((14 * dpi / 96) as i32, 500),
             note: Font::new((12 * dpi / 96) as i32, 400),
             children: vec![],
         };
-        let key = s.add(
-            KEY,
-            "msctls_hotkey32",
-            "",
-            [284, KEY_ROW + 19, 188, 30],
+        for (i, title) in ["通用", "截图", "快传"].into_iter().enumerate() {
+            let style =
+                (BS_AUTORADIOBUTTON | BS_PUSHLIKE) as u32 | if i == 0 { WS_GROUP } else { 0 };
+            s.add(
+                TAB_GENERAL + i as u32,
+                "BUTTON",
+                title,
+                [135 + i as i32 * 80, 15, 80, 30],
+                style,
+            );
+        }
+        for (id, title, y, on) in [
+            (CAPTURE_ON, "启用截图", KEY_ROW, config.capture),
+            (TRANSFER_ON, "启用快传", COLORS_ROW, config.transfer),
+            (LOGIN, "开机启动", FOLDER_ROW, false),
+            (DIRECT_ON, "直发", COLORS_ROW, config.direct),
+            (EDGE_ON, "拖放快传", KEY_ROW + ROW * 2, config.edge),
+        ] {
+            let w = if id == DIRECT_ON { 62 } else { 100 };
+            let h = s.add(
+                id,
+                "BUTTON",
+                title,
+                [472 - w, y + 18, w, 30],
+                BS_AUTOCHECKBOX as u32 | WS_GROUP,
+            );
+            SendMessageW(h, BM_SETCHECK, on as usize, 0);
+        }
+        for action in ACTIONS {
+            let r = if action == Action::Direct {
+                [237, COLORS_ROW + 18, 168, 30]
+            } else {
+                [284, KEY_ROW + 18, 188, 30]
+            };
+            let key = s.add(action.control(), "msctls_hotkey32", "", r, 0);
+            SendMessageW(key, HKM_SETHOTKEY, config.keys[action as usize] as usize, 0);
+        }
+        s.add(
+            INBOX_FOLDER,
+            "BUTTON",
+            "打开文件夹",
+            [360, RETENTION_ROW + 17, 112, 32],
             0,
-            WS_EX_CLIENTEDGE,
         );
-        SendMessageW(key, HKM_SETHOTKEY, config.key as usize, 0);
         s.add(
             BORDER_COLOR,
             "BUTTON",
             "选区",
             [257, COLORS_ROW + 18, 56, 32],
-            0,
             0,
         );
         s.add(
@@ -207,14 +251,12 @@ impl Settings {
             "标注",
             [350, COLORS_ROW + 18, 56, 32],
             0,
-            0,
         );
         s.add(
             RESET_COLORS,
             "BUTTON",
             "重置",
             [418, COLORS_ROW + 18, 54, 32],
-            0,
             0,
         );
         s.add(
@@ -223,15 +265,13 @@ impl Settings {
             "打开文件夹",
             [360, FOLDER_ROW + 18, 112, 32],
             0,
-            0,
         );
         let amount = s.add(
             AMOUNT,
             "EDIT",
             &config.amount.to_string(),
-            [290, RETENTION_ROW + 19, 64, 30],
+            [294, RETENTION_ROW + 24, 56, 20],
             ES_NUMBER as u32 | ES_CENTER as u32,
-            WS_EX_CLIENTEDGE,
         );
         SendMessageW(amount, EM_SETLIMITTEXT, 4, 0);
         let units = s.add(
@@ -240,9 +280,8 @@ impl Settings {
             "",
             [364, RETENTION_ROW + 19, 108, 176],
             CBS_DROPDOWNLIST as u32 | WS_VSCROLL,
-            0,
         );
-        for option in ["永不", "分钟后", "小时后", "天后"] {
+        for option in UNIT_NAMES {
             SendMessageW(units, CB_ADDSTRING, 0, wide(option).as_ptr() as isize);
         }
         SendMessageW(units, CB_SETCURSEL, config.unit as usize, 0);
@@ -253,9 +292,147 @@ impl Settings {
             "保存设置",
             [374, FOOTER, 116, 34],
             BS_DEFPUSHBUTTON as u32,
+        );
+        s.align_retention_fields();
+        s.select_page(match conflict {
+            Some(Action::Capture) => TAB_CAPTURE,
+            Some(_) => TAB_TRANSFER,
+            None => TAB_GENERAL,
+        });
+        s
+    }
+
+    pub unsafe fn record_hotkey(&self, action: Action) -> bool {
+        let focus = GetFocus();
+        if GetForegroundWindow() != self.hwnd
+            || focus.is_null()
+            || !is_hotkey(GetDlgCtrlID(focus) as u32)
+        {
+            return false;
+        }
+        SendMessageW(
+            focus,
+            HKM_SETHOTKEY,
+            self.config.keys[action as usize] as usize,
             0,
         );
-        s
+        true
+    }
+    pub unsafe fn release_keys(&self) {
+        self.bindings.release_except(self.hwnd, Bindings::default());
+    }
+    pub fn hot_action(&self, id: i32) -> Option<Action> {
+        self.bindings.action(id)
+    }
+    pub unsafe fn shortcut_label(&self, action: Action) -> Option<String> {
+        self.bindings
+            .active(action)
+            .then(|| controls::shortcut_label(self.config.keys[action as usize]))
+    }
+    unsafe fn checked(&self, id: u32) -> bool {
+        SendDlgItemMessageW(self.hwnd, id as i32, BM_GETCHECK, 0, 0) == BST_CHECKED as isize
+    }
+    fn footer(&self) -> i32 {
+        if self.page == TAB_GENERAL {
+            FOOTER - ROW
+        } else {
+            FOOTER
+        }
+    }
+
+    pub(super) unsafe fn select_page(&mut self, page: u32) {
+        self.page = page;
+        let footer = self.footer();
+        let direct = self.checked(DIRECT_ON);
+        let dpi = self.dpi as i32;
+        let p = |n| (n * dpi + 48) / 96;
+        for (h, r) in &mut self.children {
+            let id = GetDlgCtrlID(*h) as u32;
+            if is_tab(id) {
+                SendMessageW(*h, BM_SETCHECK, usize::from(id == page), 0);
+            } else if id == APPLY {
+                r[1] = footer;
+                MoveWindow(*h, p(r[0]), p(footer), p(r[2]), p(r[3]), 0);
+            } else {
+                let visible = match id {
+                    CAPTURE_ON | TRANSFER_ON | LOGIN => page == TAB_GENERAL,
+                    PANEL_KEY | DIRECT_ON | EDGE_ON | INBOX_FOLDER => page == TAB_TRANSFER,
+                    DIRECT_KEY => page == TAB_TRANSFER && direct,
+                    _ => page == TAB_CAPTURE,
+                };
+                ShowWindow(*h, if visible { SW_SHOWNA } else { SW_HIDE });
+            }
+        }
+        let mut frame = RECT::default();
+        let mut client = RECT::default();
+        GetWindowRect(self.hwnd, &mut frame);
+        GetClientRect(self.hwnd, &mut client);
+        let delta = p(footer + 54) - client.bottom;
+        if delta != 0 {
+            SetWindowPos(
+                self.hwnd,
+                null_mut(),
+                0,
+                0,
+                frame.right - frame.left,
+                frame.bottom - frame.top + delta,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+        RedrawWindow(
+            self.hwnd,
+            null(),
+            null_mut(),
+            RDW_INVALIDATE | RDW_ALLCHILDREN,
+        );
+    }
+    pub unsafe fn handle_control(&mut self, w: usize) -> bool {
+        let id = (w & 0xffff) as u32;
+        if w >> 16 == BN_CLICKED as usize && is_tab(id) {
+            self.select_page(id);
+            return true;
+        }
+        if w >> 16 == BN_CLICKED as usize && is_toggle(id) {
+            if id == DIRECT_ON {
+                self.select_page(self.page);
+            }
+            InvalidateRect(self.hwnd, null(), 0);
+            return true;
+        }
+        self.set_unit(w);
+        false
+    }
+    // Native edit and combo boxes choose different content heights. Center
+    // the editable line within the same 30-dip surface as the dropdown.
+    unsafe fn align_retention_fields(&self) {
+        let p = |n| self.px(n);
+        let amount = GetDlgItem(self.hwnd, AMOUNT as i32);
+        let units = GetDlgItem(self.hwnd, UNITS as i32);
+        let dc = GetDC(amount);
+        let line = self.font.measure(dc, "0").cy.clamp(p(14), p(26));
+        ReleaseDC(amount, dc);
+        MoveWindow(
+            amount,
+            p(294),
+            p(RETENTION_ROW + 19) + (p(30) - line) / 2,
+            p(56),
+            line,
+            1,
+        );
+        let mut bounds = RECT::default();
+        GetWindowRect(units, &mut bounds);
+        let item = SendMessageW(units, CB_GETITEMHEIGHT, usize::MAX, 0);
+        let delta = p(30) - (bounds.bottom - bounds.top);
+        if item > 0 && delta != 0 {
+            SendMessageW(units, CB_SETITEMHEIGHT, usize::MAX, item + delta as isize);
+        }
+    }
+    pub unsafe fn refresh_login(&mut self) {
+        let state = login_registered().ok();
+        self.login_at_open = state;
+        let control = GetDlgItem(self.hwnd, LOGIN as i32);
+        EnableWindow(control, state.is_some() as i32);
+        SendMessageW(control, BM_SETCHECK, state.unwrap_or(false) as usize, 0);
     }
     pub unsafe fn resize(&mut self, dpi: u32, frame: RECT) {
         self.dpi = dpi;
@@ -281,12 +458,16 @@ impl Settings {
                 1,
             );
         }
+        self.align_retention_fields();
         InvalidateRect(self.hwnd, null(), 1);
     }
     pub unsafe fn set_unit(&self, w: usize) {
         if w & 65535 == UNITS as usize && w >> 16 == CBN_SELCHANGE as usize {
             let unit = SendDlgItemMessageW(self.hwnd, UNITS as i32, CB_GETCURSEL, 0, 0);
-            EnableWindow(GetDlgItem(self.hwnd, AMOUNT as i32), (unit > 0) as i32);
+            let amount = GetDlgItem(self.hwnd, AMOUNT as i32);
+            EnableWindow(amount, (unit > 0) as i32);
+            InvalidateRect(amount, null(), 1);
+            InvalidateRect(GetDlgItem(self.hwnd, UNITS as i32), null(), 0);
         }
     }
     pub unsafe fn choose_color(&mut self, id: u32) {
@@ -333,22 +514,40 @@ impl Settings {
         InvalidateRect(self.hwnd, null(), 0);
     }
     pub unsafe fn apply(&mut self, lib: &Library) -> Result<bool, &'static str> {
-        let key = SendDlgItemMessageW(self.hwnd, KEY as i32, HKM_GETHOTKEY, 0, 0) as u32;
+        let keys = ACTIONS.map(|a| {
+            SendDlgItemMessageW(self.hwnd, a.control() as i32, HKM_GETHOTKEY, 0, 0) as u32
+        });
         let unit = SendDlgItemMessageW(self.hwnd, UNITS as i32, CB_GETCURSEL, 0, 0) as u32;
         let mut amount = GetDlgItemInt(self.hwnd, AMOUNT as i32, null_mut(), 0);
-        if unit == 0 {
+        let capture = self.checked(CAPTURE_ON);
+        if unit == 0 || (!capture && !(1..=9999).contains(&amount)) {
             amount = self.config.amount;
         }
-        let Colors { border, ink } = self.pending_colors;
-        let next = Config {
-            key,
+        let mut next = Config {
+            keys,
             amount,
             unit,
             colors: self.pending_colors,
+            capture,
+            transfer: self.checked(TRANSFER_ON),
+            direct: self.checked(DIRECT_ON),
+            edge: self.checked(EDGE_ON),
         };
-        if !next.valid() {
-            return Err("请使用含 Ctrl 或 Alt 的组合键，并避开 Ctrl+V 等常用快捷键。");
+        // A partial keystroke should never prevent turning a feature off.
+        for action in ACTIONS {
+            let i = action as usize;
+            if next.shortcut(action).is_none() && !shortcuts::valid(keys[i]) {
+                next.keys[i] = self.config.keys[i];
+                SendDlgItemMessageW(
+                    self.hwnd,
+                    action.control() as i32,
+                    HKM_SETHOTKEY,
+                    next.keys[i] as usize,
+                    0,
+                );
+            }
         }
+        next.validate()?;
         if unit > 3 || !(1..=9999).contains(&amount) {
             return Err("请填写 1 到 9999 之间的保留时间。");
         }
@@ -363,71 +562,156 @@ impl Settings {
                 return Ok(false);
             }
         }
-        let replace = self.config.key != key || self.hot_id == 0;
-        let id = if self.hot_id == 1 { 2 } else { 1 };
-        if replace && !next.register(self.hwnd, id) {
-            return Err("该组合键已被占用，原快捷键仍然有效。");
+        let prepared = self.bindings.prepare(self.hwnd, self.config, next);
+        if let Some(action) = prepared.conflict(next) {
+            prepared.release_except(self.hwnd, self.bindings);
+            self.select_page(if action == Action::Capture {
+                TAB_CAPTURE
+            } else {
+                TAB_TRANSFER
+            });
+            return Err(action.conflict());
         }
-        let pending = lib.private.join("preferences.tmp");
-        if fs::create_dir_all(&lib.private)
-            .and_then(|_| fs::write(&pending, format!("{key} {amount} {unit} {border} {ink}")))
-            .and_then(|_| fs::rename(&pending, lib.private.join("preferences")))
-            .is_err()
-        {
-            if replace {
-                UnregisterHotKey(self.hwnd, id);
-            }
+        if next.save(lib).is_err() {
+            prepared.release_except(self.hwnd, self.bindings);
             return Err("无法保存设置，请检查本地应用数据目录。");
         }
-        if replace {
-            if self.hot_id != 0 {
-                UnregisterHotKey(self.hwnd, self.hot_id);
-            }
-            self.hot_id = id;
-        }
+        self.bindings.release_except(self.hwnd, prepared);
+        self.bindings = prepared;
         self.config = next;
         InvalidateRect(self.hwnd, null(), 1);
+        if let Some(original) = self.login_at_open {
+            let enabled = SendDlgItemMessageW(self.hwnd, LOGIN as i32, BM_GETCHECK, 0, 0) == 1;
+            if enabled == original {
+                return Ok(true);
+            }
+            if let Err(error) = set_login(enabled) {
+                self.refresh_login();
+                MessageBoxW(
+                    self.hwnd,
+                    wide(error).as_ptr(),
+                    wide("其他设置已保存").as_ptr(),
+                    MB_ICONWARNING,
+                );
+            }
+        }
         Ok(true)
     }
-    pub unsafe fn paint(&self, dc: HDC) {
+    pub unsafe fn paint(&self, dc: HDC, colors: WindowColors) {
         let p = |i| self.px(i);
         let r = |x, y, w, h| rect(p(x), p(y), p(w), p(h));
-        const INK: u32 = 0x252425;
-        const NOTE: u32 = 0x706961;
-        const RULE: u32 = 0xe5ded5;
+        let WindowColors {
+            ink,
+            note: secondary,
+            rule,
+            ..
+        } = colors;
         let mut client = RECT::default();
         GetClientRect(self.hwnd, &mut client);
-        fill(dc, client, 0xf8f1e7);
-        for y in [KEY_ROW, FOLDER_ROW] {
-            rounded(dc, r(20, y, 470, 2 * ROW), RULE, p(14));
-            rounded(dc, r(21, y + 1, 468, 2 * ROW - 2), 0xfffdf9, p(13));
-            fill(dc, r(38, y + ROW, 434, 1), RULE);
-        }
-        for (y, title, note) in [
-            (KEY_ROW, "全局截图快捷键", "点按右侧，按下新的快捷键"),
-            (COLORS_ROW, "默认颜色", "选区边框不会出现在截图中"),
-            (FOLDER_ROW, "保存位置", "图片  /  Luma"),
-            (
-                RETENTION_ROW,
-                "自动清理",
-                "到期移至回收站，保留已修改的截图",
-            ),
-        ] {
-            label(dc, &self.font, title, r(38, y + 11, 180, 23), INK, DT_LEFT);
-            label(dc, &self.note, note, r(38, y + 36, 236, 20), NOTE, DT_LEFT);
-        }
-        for (x, color) in [
-            (229, self.pending_colors.border),
-            (322, self.pending_colors.ink),
-        ] {
-            rounded(dc, r(x, COLORS_ROW + 24, 20, 20), 0xb8b0a7, p(10));
-            rounded(dc, r(x + 1, COLORS_ROW + 25, 18, 18), color, p(9));
-        }
-        let (hint, color) = if self.hot_id == 0 {
-            ("快捷键冲突，请修改后保存", 0xa33b24)
-        } else {
-            ("截图后自动复制文件路径，按 Ctrl+V 粘贴", NOTE)
+        fill(dc, client, colors.background);
+        let groups = match self.page {
+            TAB_GENERAL => [(KEY_ROW, 2), (FOLDER_ROW, 1)],
+            TAB_TRANSFER => [(KEY_ROW, 3), (RETENTION_ROW, 1)],
+            _ => [(KEY_ROW, 2), (FOLDER_ROW, 2)],
         };
-        label(dc, &self.note, hint, r(22, FOOTER, 340, 34), color, DT_LEFT);
+        for (y, rows) in groups {
+            rounded(dc, r(20, y, 470, rows * ROW), rule, p(14));
+            rounded(dc, r(21, y + 1, 468, rows * ROW - 2), colors.panel, p(13));
+            for i in 1..rows {
+                fill(dc, r(38, y + i * ROW, 434, 1), rule);
+            }
+        }
+        let row = |y, title: &str, note: &str, width| {
+            label(
+                dc,
+                &self.font,
+                title,
+                r(38, y + 11, width, 23),
+                ink,
+                DT_LEFT,
+            );
+            label(
+                dc,
+                &self.note,
+                note,
+                r(38, y + 35, width, 20),
+                secondary,
+                DT_LEFT,
+            );
+        };
+        let hint = match self.page {
+            TAB_GENERAL => {
+                row(KEY_ROW, "截图", "框选屏幕、标注并复制图片路径", 325);
+                row(COLORS_ROW, "局域网快传", "在同一局域网收发文件和文本", 325);
+                row(FOLDER_ROW, "开机启动", "登录后自动在托盘运行 Luma", 325);
+                if self.config.transfer && !self.checked(TRANSFER_ON) {
+                    "快传将暂停收发，重新开启后自动续传"
+                } else {
+                    "保存后，菜单和快捷键会随开关同步更新"
+                }
+            }
+            TAB_TRANSFER => {
+                row(KEY_ROW, "打开快传面板", "拖入文件或按 Ctrl+V 发送", 232);
+                row(
+                    COLORS_ROW,
+                    "剪贴板直发",
+                    "直接发送剪贴板内容给默认设备",
+                    195,
+                );
+                row(
+                    KEY_ROW + 2 * ROW,
+                    "拖文件到屏幕右侧打开快传",
+                    "默认设备在线时，拖到面板上松手即发",
+                    324,
+                );
+                row(RETENTION_ROW, "接收位置", "下载  /  Luma", 304);
+                if !self.checked(TRANSFER_ON) {
+                    "快传已关闭，可在「通用」中开启"
+                } else {
+                    "关闭面板仍可接收。关闭快传后暂停收发。"
+                }
+            }
+            _ => {
+                row(KEY_ROW, "开始截图", "点击右侧，按下新的快捷键", 232);
+                row(COLORS_ROW, "默认颜色", "选区边框不会出现在截图中", 186);
+                row(FOLDER_ROW, "保存位置", "图片  /  Luma", 310);
+                row(
+                    RETENTION_ROW,
+                    "自动清理",
+                    "到期移至回收站，保留已修改的截图",
+                    238,
+                );
+                let mut amount = r(290, RETENTION_ROW + 19, 64, 30);
+                if colors.high_contrast {
+                    rounded(dc, amount, ink, p(7));
+                    InflateRect(&mut amount, -p(1), -p(1));
+                }
+                rounded(dc, amount, colors.control, p(6));
+                for (x, color) in [
+                    (229, self.pending_colors.border),
+                    (322, self.pending_colors.ink),
+                ] {
+                    rounded(dc, r(x, COLORS_ROW + 24, 20, 20), colors.note, p(10));
+                    rounded(dc, r(x + 1, COLORS_ROW + 25, 18, 18), color, p(9));
+                }
+                if self.checked(CAPTURE_ON) {
+                    "截图后自动复制文件路径，按 Ctrl+V 粘贴"
+                } else {
+                    "截图已关闭，可在「通用」中开启"
+                }
+            }
+        };
+        let (hint, color) = self
+            .bindings
+            .conflict(self.config)
+            .map_or((hint, secondary), |a| (a.conflict(), colors.error));
+        label(
+            dc,
+            &self.note,
+            hint,
+            r(22, self.footer(), 340, 34),
+            color,
+            DT_LEFT,
+        );
     }
 }

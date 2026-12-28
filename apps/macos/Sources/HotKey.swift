@@ -41,14 +41,15 @@ struct Shortcut: Codable, Equatable {
   }
 }
 
-private let signature: OSType = 0x4c55_4d41  // LUMA
 final class HotKey {
+  private let signature: OSType
   private var token: EventHotKeyRef?
   private var handler: EventHandlerRef?
-  private var current: Shortcut?
+  fileprivate private(set) var current: Shortcut?
   private var sequence: UInt32 = 0
   var trigger: () -> Void = {}
-  init() {
+  init(signature: OSType = 0x4c55_4d41) {
+    self.signature = signature
     var type = EventTypeSpec(
       eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
     InstallEventHandler(
@@ -59,8 +60,10 @@ final class HotKey {
         let ok = GetEventParameter(
           event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID),
           nil, MemoryLayout<EventHotKeyID>.size, nil, &id)
-        guard ok == noErr, id.signature == signature else { return OSStatus(eventNotHandledErr) }
         let hotkey = Unmanaged<HotKey>.fromOpaque(info).takeUnretainedValue()
+        guard ok == noErr, id.signature == hotkey.signature else {
+          return OSStatus(eventNotHandledErr)
+        }
         if id.id == hotkey.sequence { hotkey.trigger() }
         return noErr
       }, 1, &type, Unmanaged.passUnretained(self).toOpaque(), &handler)
@@ -91,6 +94,7 @@ final class HotKey {
   }
 
   func unregister() {
+    guard token != nil else { return }
     if let token { UnregisterEventHotKey(token) }
     token = nil
     current = nil
@@ -99,5 +103,94 @@ final class HotKey {
   deinit {
     unregister()
     if let handler { RemoveEventHandler(handler) }
+  }
+}
+
+enum ShortcutAction: Int, CaseIterable {
+  case capture, panel, direct
+
+  var signature: OSType { 0x4c55_4d41 + UInt32(rawValue) }
+  var title: String {
+    switch self {
+    case .capture: return "开始截图"
+    case .panel: return "打开快传面板"
+    case .direct: return "剪贴板直发"
+    }
+  }
+  var storage: String {
+    switch self {
+    case .capture: return "shortcut"
+    case .panel: return "drop.panelShortcut"
+    case .direct: return "drop.directShortcut"
+    }
+  }
+  var initial: Shortcut {
+    switch self {
+    case .capture: return .initial
+    case .panel: return Shortcut(code: 1, flags: UInt32(optionKey | shiftKey))
+    case .direct: return Shortcut(code: 1, flags: UInt32(optionKey))
+    }
+  }
+}
+
+extension Shortcut {
+  var menuFlags: NSEvent.ModifierFlags {
+    var result = NSEvent.ModifierFlags()
+    if flags & UInt32(cmdKey) != 0 { result.insert(.command) }
+    if flags & UInt32(optionKey) != 0 { result.insert(.option) }
+    if flags & UInt32(shiftKey) != 0 { result.insert(.shift) }
+    if flags & UInt32(controlKey) != 0 { result.insert(.control) }
+    return result
+  }
+
+  var menuKey: String {
+    switch code {
+    case 49: return " "
+    case 27: return "-"
+    case 39: return "'"
+    default:
+      if keyName.hasPrefix("F"), let number = Int(keyName.dropFirst()),
+        let scalar = UnicodeScalar(NSF1FunctionKey + number - 1)
+      {
+        return String(scalar)
+      }
+      return keyName.lowercased()
+    }
+  }
+}
+
+/// Each action has its own Carbon signature. Disabled actions hold no global keys.
+final class ShortcutBindings {
+  private let keys = ShortcutAction.allCases.map { HotKey(signature: $0.signature) }
+  var trigger: (ShortcutAction) -> Void = { _ in }
+
+  init() {
+    for action in ShortcutAction.allCases {
+      keys[action.rawValue].trigger = { [weak self] in self?.trigger(action) }
+    }
+  }
+
+  func register(_ key: Shortcut, for action: ShortcutAction) -> Bool {
+    let binding = keys[action.rawValue]
+    guard !keys.contains(where: { $0 !== binding && $0.current == key }) else { return false }
+    return binding.register(key)
+  }
+
+  func unregisterAll() { keys.forEach { $0.unregister() } }
+
+  func update(_ requested: [ShortcutAction: Shortcut]) -> Set<ShortcutAction> {
+    for action in ShortcutAction.allCases where requested[action] == nil {
+      keys[action.rawValue].unregister()
+    }
+    var conflicts: Set<ShortcutAction> = []
+    for action in ShortcutAction.allCases {
+      if let key = requested[action], !register(key, for: action) {
+        conflicts.insert(action)
+      }
+    }
+    return conflicts
+  }
+  func handleLocal(_ event: NSEvent) -> Bool {
+    keys.contains { $0.handleLocal(event) }
   }
 }

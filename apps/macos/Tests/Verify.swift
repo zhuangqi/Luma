@@ -1,6 +1,8 @@
 import AppKit
+import Carbon.HIToolbox
 import ImageIO
 import ScreenCaptureKit
+import ServiceManagement
 
 private func expect(_ condition: @autoclosure () -> Bool, _ text: String) throws {
   if !condition() { throw Failure("FAIL: " + text) }
@@ -114,11 +116,13 @@ private let out = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
   try expect(p.borderRGB == 0xffffff && p.inkRGB == 0xff514c, "white selection and red ink")
   p.borderRGB = 0x000000
   p.inkRGB = 0xe37509
-  p.saveShortcut = { _ in true }
+  p.saveShortcut = { _, _ in true }
   p.setShortcut(try .parse(4, [.option, .control]))
   p.setRetention(7200)
   let restored = Preferences(defaults: defaults)
-  try expect(restored.shortcut == p.shortcut && restored.seconds == 7200, "settings round trip")
+  try expect(
+    restored.shortcut(.capture) == p.shortcut(.capture) && restored.seconds == 7200,
+    "settings round trip")
   try expect(restored.borderRGB == 0 && restored.inkRGB == 0xe37509, "independent saved colors")
   defaults.set(-1, forKey: "borderRGB")
   defaults.set(0x1000000, forKey: "inkRGB")
@@ -127,7 +131,7 @@ private let out = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
     fallback.borderRGB == 0xffffff && fallback.inkRGB == 0xff514c, "invalid color fallback")
   restored.setShortcut(.initial)
   try expect(
-    restored.shortcut == p.shortcut && !restored.error.isEmpty,
+    restored.shortcut(.capture) == p.shortcut(.capture) && !restored.error.isEmpty,
     "registration conflict keeps previous key")
   print(
     "PASS  Swift ↔ Rust · reverse 2x crop · ink coordinates · undo/redo · PNG round trip · receipt · schedule · preferences"
@@ -219,10 +223,143 @@ private func streamError(_ code: SCStreamError.Code) -> NSError {
   return rep.cgImage!
 }
 
+@MainActor private func verifyDrop() throws {
+  let screen = NSRect(x: -1440, y: -400, width: 1440, height: 900)
+  try expect(
+    QuickDrop.edgeFrame(screen, point: NSPoint(x: -20, y: 20), size: QuickDrop.size) == nil,
+    "edge only")
+  for y in [-399, 20, 499] {
+    let pt = NSPoint(x: -1, y: y)
+    let frame = QuickDrop.edgeFrame(screen, point: pt, size: QuickDrop.size)!
+    try expect(
+      screen.contains(frame) && frame.contains(pt), "edge under cursor on auxiliary display")
+  }
+  let model = QuickDrop()
+  model.icon = lumaMenuIcon(in: out.deletingLastPathComponent().appendingPathComponent("assets"))
+  model.state.peers = [.init(id: "abcde", name: "工作室 PC", online: true, trusted: true)]
+  model.state.target = "abcde"
+  model.directShortcut = ShortcutAction.direct.initial
+  model.latest = { out.appendingPathComponent("test-selection.png") }
+  try expect(model.state.ready, "paired target")
+  let panel = model.makePanel()
+  defer { panel.close() }
+  let face = panel.contentView!
+  func preview(_ name: String, dark: Bool = false) throws {
+    panel.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+    RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+    try expect(face.fittingSize == QuickDrop.size, "drop panel geometry")
+    try render(face, name)
+  }
+  try preview("test-drop")
+  try preview("test-drop-dark", dark: true)
+  model.state.progress = 62
+  model.state.pending = 2
+  model.state.status = "发往 工作室 PC · 设计素材.zip"
+  model.state.detail = "62%  ·  106.8 MB/s  ·  1536.0 MB"
+  try preview("test-drop-progress")
+  model.state.waiting = true
+  model.state.status = "等待网络恢复 · 发往 工作室 PC"
+  model.state.detail = "中断前进度 62%  ·  联网后自动续传"
+  try preview("test-drop-waiting")
+  model.state.pending = 0
+  model.state.status = "等待恢复接收 · 工作室 PC"
+  model.state.detail = "已保存 62%  ·  对方上线后自动续传"
+  try preview("test-drop-restart", dark: true)
+  model.state.progress = -1
+  model.state.pending = 2
+  model.state.status = "等待设备上线 · 工作室 PC"
+  model.state.detail = "已保留上次任务  ·  连接后自动续传"
+  try preview("test-drop-queued")
+  model.state.waiting = false
+  model.state.token = 1
+  model.state.prompt = "工作室 PC · 123456"
+  try preview("test-drop-pair", dark: true)
+  model.state.target = "missing"
+  try expect(!model.state.ready, "no automatic fallback to another device")
+  print("PASS  Quick Drop · pinned device · auxiliary display edge · light/dark")
+}
+
+@MainActor private func verifyFeatureMenu() throws {
+  let suite = "test.luma.features." + UUID().uuidString
+  let store = UserDefaults(suiteName: suite)!
+  defer { store.removePersistentDomain(forName: suite) }
+  let model = Preferences(defaults: store)
+  let target = App()
+  func menu() -> NSMenu {
+    App.makeStatusMenu(model, target: target, hasScreenshot: true)
+  }
+  let panel = ShortcutAction.panel.initial
+  let direct = ShortcutAction.direct.initial
+  try expect(model.requestedShortcuts == [.capture: .initial], "no LAN keys before opt-in")
+  try expect(menu().item(withTitle: "局域网快传") == nil, "no disabled menu item")
+  model.transferEnabled = true
+  let full = menu()
+  full.update()
+  let items = full.items.filter { !$0.isSeparatorItem }
+  try expect(full.size.width > 0 && full.size.height > 0, "native menu layout")
+  try expect(items.allSatisfy { $0.isEnabled }, "AppKit enables all displayed menu actions")
+  let firstUse = App.makeStatusMenu(model, target: target, hasScreenshot: false)
+  try expect(
+    firstUse.items.filter { !$0.isSeparatorItem }.map(\.title) == [
+      "开始截图", "局域网快传", "打开文件夹", "设置…", "退出 Luma",
+    ], "compact menu before the first screenshot")
+  try expect(
+    items.map(\.title) == ["开始截图", "局域网快传", "复制上次截图路径", "打开文件夹", "设置…", "退出 Luma"],
+    "actions before files")
+  try expect(
+    items[0].keyEquivalent == "a" && items[0].keyEquivalentModifierMask == .option,
+    "native capture shortcut")
+  try expect(
+    items[1].keyEquivalent.lowercased() == "s"
+      && items[1].keyEquivalentModifierMask.contains([.option, .shift]),
+    "panel key is distinct from direct")
+  let folders = items[3].submenu
+  folders?.update()
+  try expect(folders?.items.map(\.title) == ["截图文件夹", "快传接收文件夹"], "one folder submenu")
+  try expect(
+    folders?.items.allSatisfy({ $0.isEnabled && $0.action != nil }) == true,
+    "both folder commands are active")
+  try expect(
+    model.requestedShortcuts == [.capture: .initial, .panel: panel, .direct: direct],
+    "three separate global shortcuts")
+  model.saveShortcut = { _, _ in true }
+  model.setShortcut(direct, for: .panel)
+  try expect(!model.error.isEmpty && model.shortcut(.panel) == panel, "reject duplicate direct key")
+  let custom = try Shortcut.parse(4, [.option, .control])
+  model.setShortcut(custom, for: .panel)
+  try expect(menu().item(withTitle: "局域网快传")?.keyEquivalent == "h", "panel menu updates")
+  model.conflicts = [.panel]
+  try expect(
+    menu().item(withTitle: "局域网快传")?.keyEquivalent == "", "no fake shortcut if registration failed")
+  model.conflicts = []
+  model.directEnabled = false
+  model.edgeEnabled = false
+  model.captureEnabled = false
+  try expect(model.requestedShortcuts == [.panel: custom], "panel only")
+  try expect(
+    menu().item(withTitle: "打开文件夹")?.submenu == nil && menu().item(withTitle: "复制上次截图路径") == nil,
+    "single destination without stale capture action")
+  let restored = Preferences(defaults: store)
+  try expect(
+    restored.requestedShortcuts == [.panel: custom] && !restored.edgeEnabled
+      && !restored.directEnabled, "restore switches and shortcuts")
+  model.transferEnabled = false
+  try expect(
+    menu().items.map(\.title) == ["设置…", "退出 Luma"] && model.requestedShortcuts.isEmpty,
+    "settings stay reachable with both off")
+  model.transferEnabled = true
+  try expect(
+    !model.edgeEnabled && !model.directEnabled && model.shortcut(.panel) == custom,
+    "preserve child choices on resume")
+  print("PASS  Menu · folder grouping · feature switches · shortcut persistence and conflicts")
+}
+
 @MainActor private func verifyUI() throws {
   let app = NSApplication.shared
   app.setActivationPolicy(.accessory)
   app.finishLaunching()
+  try verifyFeatureMenu()
+  try verifyDrop()
   app.applicationIconImage = NSImage(contentsOf: out.appendingPathComponent("Luma.icns"))
   let menuIcon = lumaMenuIcon(in: out.deletingLastPathComponent().appendingPathComponent("assets"))
   try expect(menuIcon?.isTemplate == true, "monochrome menu icon")
@@ -255,6 +392,47 @@ private func streamError(_ code: SCStreamError.Code) -> NSError {
   let newHotkey = HotKey()
   try expect(newHotkey.register(test), "release shortcut before relaunch")
   newHotkey.unregister()
+  let bindings = ShortcutBindings()
+  var actions: [ShortcutAction] = []
+  bindings.trigger = { actions.append($0) }
+  let other = try Shortcut.parse(103, [.command, .control, .option])
+  try expect(
+    bindings.update([.panel: test, .direct: other]).isEmpty, "independent panel and direct keys")
+  _ = bindings.handleLocal(hotkeyEvent(modifiers))
+  _ = bindings.handleLocal(hotkeyEvent([.command, .control, .option]))
+  try expect(actions == [.panel, .direct], "open panel and direct send have different callbacks")
+  func carbonPress(_ action: ShortcutAction, generation: UInt32 = 1) throws {
+    var event: EventRef?
+    guard
+      CreateEvent(
+        nil, OSType(kEventClassKeyboard), UInt32(kEventHotKeyPressed), 0,
+        0, &event) == noErr, let event
+    else { throw Failure("Unable to create hot key fixture") }
+    defer { ReleaseEvent(event) }
+    var id = EventHotKeyID(signature: action.signature, id: generation)
+    try expect(
+      SetEventParameter(
+        event, EventParamName(kEventParamDirectObject),
+        EventParamType(typeEventHotKeyID), MemoryLayout<EventHotKeyID>.size, &id) == noErr,
+      "attach hotkey action")
+    _ = SendEventToEventTarget(event, GetApplicationEventTarget())
+  }
+  actions = []
+  try carbonPress(.panel)
+  try carbonPress(.direct)
+  try expect(
+    actions == [.panel, .direct], "separate Carbon event signatures route to the correct action")
+  try expect(
+    bindings.update([.panel: test, .direct: other, .capture: test]) == [.capture],
+    "activation collision cannot steal another action")
+  _ = bindings.update([.panel: test])
+  try carbonPress(.direct)
+  try expect(actions == [.panel, .direct], "stale direct event ignored after disabling")
+  try expect(
+    !bindings.handleLocal(hotkeyEvent([.command, .control, .option])),
+    "disabled direct shortcut released")
+  _ = bindings.update([:])
+  try expect(!bindings.handleLocal(hotkeyEvent(modifiers)), "panel shortcut released")
   try expect(hk.register(test), "recover shortcut on failed relaunch")
   let view = CaptureView(image: fixture(), size: NSSize(width: 720, height: 460))
   let w = NSWindow(
@@ -376,33 +554,108 @@ private func streamError(_ code: SCStreamError.Code) -> NSError {
   defer { defaults.removePersistentDomain(forName: suite) }
   var preflight = false
   let access = ScreenAccess(preflight: { preflight })
-  let model = Preferences(defaults: defaults, access: access)
+  final class LoginStub: LoginService {
+    var status = SMAppService.Status.notRegistered
+    var fail = false
+    func register() throws {
+      if fail { throw Failure("registration failed") }
+      status = .enabled
+    }
+    func unregister() throws { status = .notRegistered }
+  }
+  let login = LoginStub()
+  let model = Preferences(defaults: defaults, access: access, loginService: login)
+  model.setLogin(true)
+  try expect(model.loginStatus == .enabled, "register login item")
+  model.setLogin(false)
+  try expect(model.loginStatus == .notRegistered, "remove login item")
+  login.fail = true
+  model.setLogin(true)
+  try expect(!model.loginError.isEmpty && model.loginStatus == .notRegistered, "login error")
+  login.status = .requiresApproval
+  model.refreshLogin()
+  try expect(model.loginStatus == .requiresApproval && model.loginError.isEmpty, "external change")
+  login.status = .notRegistered
+  model.refreshLogin()
   access.refresh()
   let window = makePreferencesWindow(model)
   defer { window.close() }
   let host = window.contentView!
+  // Switch the same idle panel between appearances without starting LAN discovery.
+  let transfer = QuickDrop()
+  transfer.icon = lumaMenuIcon(in: out.deletingLastPathComponent().appendingPathComponent("assets"))
+  let dropWindow = transfer.makePanel()
+  defer { dropWindow.close() }
+  let drop = dropWindow.contentView!
   func layout() throws -> NSSize {
+    dropWindow.appearance = window.appearance
     RunLoop.main.run(until: Date().addingTimeInterval(0.1))
     host.layoutSubtreeIfNeeded()
     try expect(host.bounds.size == host.fittingSize, "settings window follows its content")
     try expect(host.bounds.width == 518, "settings controls fit the window")
     return host.bounds.size
   }
+  func checkGroupTint(_ image: CGImage, dark: Bool) throws {
+    // Sample the window margin and the empty inset before the first row's icon.
+    let scale = image.width / Int(host.bounds.width)
+    let background = rgb(image, x: 10 * scale, y: 82 * scale)
+    let group = rgb(image, x: 28 * scale, y: 82 * scale)
+    try expect(
+      dark ? group > background : group < background, "settings group contrasts with window")
+    let panel = try render(drop, dark ? "test-drop-search-dark" : "test-drop-search")
+    let factor = panel.width / Int(QuickDrop.size.width)
+    try expect(
+      rgb(panel, x: 6 * factor, y: 80 * factor) == background,
+      "Quick Drop and Settings share the system window background")
+    try expect(
+      rgb(panel, x: 30 * factor, y: 80 * factor) == group,
+      "Quick Drop and Settings share the group tint")
+    print(
+      "PASS  Settings and Quick Drop · \(dark ? "dark" : "light") · "
+        + String(format: "window #%06X · group #%06X", background, group))
+  }
 
   window.appearance = NSAppearance(named: .aqua)
+  let general = try layout()
+  try render(host, "test-settings-general-default")
+  model.transferEnabled = true
+  try await Task.sleep(for: .milliseconds(350))
+  let both = try layout()
+  try expect(both == general, "stable general settings when enabling both features")
+  try checkGroupTint(render(host, "test-settings-general"), dark: false)
+  window.appearance = NSAppearance(named: .darkAqua)
+  _ = try layout()
+  try checkGroupTint(render(host, "test-settings-general-dark"), dark: true)
+  model.page = .transfer
+  let quick = try layout()
+  try checkGroupTint(render(host, "test-settings-quick-dark"), dark: true)
+  window.appearance = NSAppearance(named: .aqua)
+  _ = try layout()
+  try checkGroupTint(render(host, "test-settings-quick"), dark: false)
+  model.record(.panel)
+  let recordingPanel = try layout()
+  try expect(quick == recordingPanel, "recording a panel shortcut keeps the same size")
+  model.directEnabled = false
+  try expect(!model.recording, "feature switches stop recording")
+  _ = try layout()
+  try render(host, "test-settings-quick-no-direct")
+  model.transferEnabled = false
+  _ = try layout()
+  try render(host, "test-settings-quick-paused")
+  model.page = .capture
   let pending = try layout()
   try render(host, "test-settings-pending")
   preflight = true
   access.refresh()
   let compact = try layout()
   try expect(compact.height < pending.height, "grant removes the entire permission footer")
-  try render(host, "test-settings")
+  try checkGroupTint(render(host, "test-settings"), dark: false)
   window.appearance = NSAppearance(named: .darkAqua)
   model.seconds = 900
   try await access.check {}
   let verified = try layout()
   try expect(verified == compact, "verified access needs no permission controls")
-  try render(host, "test-settings-dark")
+  try checkGroupTint(render(host, "test-settings-dark"), dark: true)
   if let frame = host.superview {
     try render(frame, "test-settings-window")
   }
@@ -428,7 +681,8 @@ private func streamError(_ code: SCStreamError.Code) -> NSError {
   let restored = try layout()
   try expect(restored == compact, "successful recheck removes recovery guidance")
 
-  model.shortcut = try Shortcut.parse(103, [.command, .option, .control, .shift])
+  model.saveShortcut = { _, _ in true }
+  model.setShortcut(try Shortcut.parse(103, [.command, .option, .control, .shift]))
   model.seconds = 9999 * 60
   let custom = try layout()
   try expect(custom == compact, "long shortcuts and custom periods fit the original rows")

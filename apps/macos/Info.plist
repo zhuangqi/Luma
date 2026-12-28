@@ -13,6 +13,8 @@
     <key>CFBundleDevelopmentRegion</key><string>zh_CN</string>
     <key>LSMinimumSystemVersion</key><string>14.0</string>
     <key>LSUIElement</key><true/>
+    <key>NSLocalNetworkUsageDescription</key><string>开启快传后，Luma 在局域网发现电脑，并与已配对的设备直接传输文件和文本。</string>
+    <key>NSBonjourServices</key><array><string>_lumadrop._tcp</string></array>
     <key>NSHighResolutionCapable</key><true/>
     <key>NSScreenCaptureUsageDescription</key><string>Luma 仅在你发起截图时读取画面，用于框选、矩形与画笔标注和本地保存。权限检查不会截取画面。</string>
 </dict>

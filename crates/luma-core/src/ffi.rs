@@ -177,3 +177,86 @@ pub unsafe extern "C" fn luma_sweep_cancellable(
         |p| CString::new(p.to_string_lossy().as_bytes()).is_ok_and(|s| recycle(s.as_ptr()) != 0),
     )
 }
+
+use transfer::{Hub, Payload};
+fn returned(s: String) -> *mut c_char {
+    CString::new(s).map_or(std::ptr::null_mut(), CString::into_raw)
+}
+#[no_mangle]
+pub unsafe extern "C" fn luma_drop_new(
+    dir: *const c_char,
+    inbox: *const c_char,
+    wake: extern "C" fn(),
+) -> *mut Hub {
+    let path = |s| std::path::PathBuf::from(CStr::from_ptr(s).to_string_lossy().as_ref());
+    Box::into_raw(Box::new(Hub::start(path(dir), path(inbox), wake)))
+}
+#[no_mangle]
+pub unsafe extern "C" fn luma_drop_free(h: *mut Hub) {
+    if !h.is_null() {
+        drop(Box::from_raw(h))
+    }
+}
+#[no_mangle]
+pub extern "C" fn luma_drop_view(h: &Hub) -> *mut c_char {
+    returned(serde_json::to_string(&h.view()).unwrap_or_default())
+}
+#[no_mangle]
+pub extern "C" fn luma_drop_notice(h: &Hub) -> *mut c_char {
+    returned(h.notice())
+}
+#[no_mangle]
+pub extern "C" fn luma_drop_text(h: &Hub) -> *mut c_char {
+    returned(h.text().unwrap_or_default())
+}
+fn outcome(r: std::io::Result<()>) -> *mut c_char {
+    r.err()
+        .map_or(std::ptr::null_mut(), |e| returned(e.to_string()))
+}
+#[no_mangle]
+pub unsafe extern "C" fn luma_drop_action(
+    h: &Hub,
+    cmd: *const c_char,
+    value: *const c_char,
+    token: usize,
+) -> *mut c_char {
+    let Ok(v) = CStr::from_ptr(value).to_str() else {
+        return returned("无效文本".into());
+    };
+    outcome(match CStr::from_ptr(cmd).to_bytes() {
+        b"pair" => h.pair(v),
+        b"select" | b"forget" => h.select(v, CStr::from_ptr(cmd).to_bytes() == b"forget"),
+        b"confirm" => {
+            h.confirm(token, v == "yes");
+            Ok(())
+        }
+        b"panel" => {
+            h.panel(v == "open");
+            Ok(())
+        }
+        b"disable" => {
+            h.disable();
+            Ok(())
+        }
+        b"cancel" => {
+            h.cancel();
+            Ok(())
+        }
+        b"copied" => {
+            h.copied();
+            Ok(())
+        }
+        b"text" => h.send(Payload::Text(v.to_owned())),
+        b"paths" => serde_json::from_str(v)
+            .map_err(std::io::Error::from)
+            .and_then(|p| h.send(Payload::Paths(p))),
+        _ => Err(std::io::Error::other("未知操作")),
+    })
+}
+#[no_mangle]
+pub unsafe extern "C" fn luma_drop_image(h: &Hub, p: *const u8, len: usize) -> *mut c_char {
+    if p.is_null() || len > transfer::MAX_IMAGE {
+        return returned("图片为空或过大".into());
+    }
+    outcome(h.send(Payload::Image(std::slice::from_raw_parts(p, len).to_vec())))
+}

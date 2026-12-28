@@ -43,3 +43,15 @@ LumaSweep luma_sweep(const char *root,const char *receipts,uint64_t seconds,uint
 LumaSweep luma_sweep_cancellable(const char *root, const char *receipts, uint64_t seconds,
                                  const void *context, uint8_t (*cancelled)(const void *),
                                  uint8_t (*recycle)(const char *));
+
+// Quick Drop. Only the wake function runs on worker threads. It must remain valid
+// for the process lifetime and enqueue UI work without retaining the hub.
+typedef struct LumaDrop LumaDrop;
+LumaDrop *luma_drop_new(const char *dir,const char *downloads,void (*wake)(void));
+void luma_drop_free(LumaDrop *);
+char *luma_drop_view(const LumaDrop *);
+char *luma_drop_notice(const LumaDrop *);
+char *luma_drop_text(const LumaDrop *);
+// Returns NULL on success. All returned strings use luma_string_free.
+char *luma_drop_action(const LumaDrop *,const char *action,const char *value,size_t token);
+char *luma_drop_image(const LumaDrop *,const uint8_t *data,size_t count);

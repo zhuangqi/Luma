@@ -112,7 +112,7 @@ struct ScreenAccessFooter: View {
         }
         if status.needsHelp {
           Text("在「录屏与系统录音」中开启 Luma 并重启应用。\n若仍未生效，请移除旧条目，再添加当前应用。")
-            .foregroundStyle(SettingsColors.note)
+            .foregroundStyle(WindowColors.note)
             .fixedSize(horizontal: false, vertical: true)
         }
       }

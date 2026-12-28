@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/luma-core", "apps/windows"]
+members = ["crates/luma-core", "crates/luma-transfer", "apps/windows"]
 default-members = ["crates/luma-core"]
 resolver = "2"
 

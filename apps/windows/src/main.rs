@@ -1,5 +1,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 #[cfg(any(windows, test))]
+mod dib;
+#[cfg(any(windows, test))]
 mod dispatch;
 #[cfg(windows)]
 mod editor;
@@ -8,7 +10,11 @@ mod graphics;
 #[cfg(windows)]
 mod host;
 #[cfg(windows)]
+mod quick_drop;
+#[cfg(windows)]
 mod settings;
+#[cfg(any(windows, test))]
+mod theme;
 #[cfg(windows)]
 mod windows_io;
 #[cfg(windows)]

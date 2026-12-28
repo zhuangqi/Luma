@@ -81,8 +81,10 @@ impl Library {
     }
 }
 pub unsafe fn copy_path(hwnd: HWND, p: &Path) -> bool {
+    copy_wide(hwnd, &wpath(p))
+}
+pub unsafe fn copy_wide(hwnd: HWND, bytes: &[u16]) -> bool {
     const UNICODE_TEXT: u32 = 13;
-    let bytes = wpath(p);
     let mem = GlobalAlloc(GMEM_MOVEABLE, bytes.len() * 2);
     if mem.is_null() {
         return false;

@@ -5,7 +5,7 @@
 - `assets/Luma.png` 是用于 macOS 和 Windows 的方形原图。它由内置 imagegen 生成，选用六款设计中第一排中间的眠猫。最终配色采用六款配色方案中第一排中间的米白底黑猫。
 - `assets/MenuBar.svg` 是手工绘制的单色矢量模板。绘制时按菜单栏的 20 × 18 点调整眼睛和尾巴间的留白，由 macOS 跟随菜单栏背景着色。
 - 在 Mac 上执行 `make macos windows`。构建脚本为 PNG 加上圆角和轻微投影，生成 `build/Luma.icns`、`build/Luma.ico` 和 `build/icon.png`，并同步 Windows 资源文件 `apps/windows/Luma.ico`。
-- Mac 应用将单色模板和以图标内容命名的 ICNS 放进签名包。Windows 窗口与托盘图标由同一组 ICO 资源生成。设置界面沿用眠猫图标的米白与炭黑，macOS 会跟随系统切换浅色和深色外观。
+- Mac 应用将单色模板和以图标内容命名的 ICNS 放进签名包。Windows 窗口与托盘图标由同一组 ICO 资源生成。macOS 和 Windows 的设置与快传均跟随各自系统的浅色或深色外观。图标底色只用于品牌资源，窗口背景用色详见 [Luma 设计规范](../docs/design.md)。
 
 ## 轮廓设计提示词
 

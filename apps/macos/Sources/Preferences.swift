@@ -1,5 +1,21 @@
 import AppKit
+import ServiceManagement
 import SwiftUI
+
+protocol LoginService {
+  var status: SMAppService.Status { get }
+  func register() throws
+  func unregister() throws
+}
+
+extension SMAppService: LoginService {}
+
+enum SettingsPage: String, CaseIterable, Identifiable {
+  case general = "通用"
+  case capture = "截图"
+  case transfer = "快传"
+  var id: Self { self }
+}
 
 final class Preferences: ObservableObject {
   static let periods = [0, 60, 300, 900, 1800, 3600, 21600, 86400, 259200, 604800, 2_592_000]
@@ -16,21 +32,92 @@ final class Preferences: ObservableObject {
   @Published var unit = 86400
   @Published var pending: Int?
   let defaults: UserDefaults
-  @Published var shortcut: Shortcut
+  @Published var page = SettingsPage.general {
+    didSet { if page != oldValue { stopRecording() } }
+  }
+  @Published var captureEnabled: Bool {
+    didSet { changed(captureEnabled, "capture.enabled") }
+  }
+  @Published var transferEnabled: Bool {
+    didSet { changed(transferEnabled, "drop.enabled") }
+  }
+  @Published var edgeEnabled: Bool {
+    didSet { changed(!edgeEnabled, "drop.edgeDisabled") }
+  }
+  @Published var directEnabled: Bool {
+    didSet { changed(!directEnabled, "drop.directDisabled") }
+  }
+  @Published private var shortcuts: [ShortcutAction: Shortcut]
   @Published var seconds: Int
-  @Published var recording = false
-  @Published var error = ""
+  @Published private(set) var recordingAction: ShortcutAction?
+  @Published var conflicts: Set<ShortcutAction> = []
+  @Published private(set) var error = ""
+  @Published private(set) var errorAction: ShortcutAction?
+  var recording: Bool { recordingAction != nil }
+
+  func shortcut(_ action: ShortcutAction) -> Shortcut {
+    shortcuts[action] ?? action.initial
+  }
+  func enabled(_ action: ShortcutAction) -> Bool {
+    switch action {
+    case .capture: return captureEnabled
+    case .panel: return transferEnabled
+    case .direct: return transferEnabled && directEnabled
+    }
+  }
+  func activeShortcut(_ action: ShortcutAction) -> Shortcut? {
+    enabled(action) && !conflicts.contains(action) ? shortcut(action) : nil
+  }
+  var requestedShortcuts: [ShortcutAction: Shortcut] {
+    shortcuts.filter { enabled($0.key) }
+  }
+  private func changed(_ value: Bool, _ name: String) {
+    stopRecording()
+    defaults.set(value, forKey: name)
+    error = ""
+    onFeaturesChanged()
+  }
+  private let loginService: LoginService
+  @Published private(set) var loginStatus: SMAppService.Status = .notRegistered
+  @Published private(set) var loginError = ""
+
+  func refreshLogin() {
+    loginStatus = loginService.status
+    loginError = ""
+  }
+
+  func setLogin(_ enabled: Bool) {
+    refreshLogin()
+    guard enabled != (loginStatus == .enabled) else { return }
+    if enabled && loginStatus == .requiresApproval {
+      SMAppService.openSystemSettingsLoginItems()
+      return
+    }
+    do {
+      if enabled { try loginService.register() } else { try loginService.unregister() }
+    } catch {
+      loginError = "无法更改开机启动设置：" + error.localizedDescription
+    }
+    loginStatus = loginService.status
+  }
+
   let access: ScreenAccess
   @Published var cleanupNotice = ""
   var checkAccess: () -> Void = {}
   var openPrivacy: () -> Void = {}
   var restart: () -> Void = {}
   var openFolder: () -> Void = {}
-  var saveShortcut: (Shortcut) -> Bool = { _ in false }
+  var openInbox: () -> Void = {}
+  var saveShortcut: (ShortcutAction, Shortcut) -> Bool = { _, _ in false }
+  var onFeaturesChanged: () -> Void = {}
   var onRetention: () -> Void = {}
   private var keyMonitor: Any?
 
-  @MainActor init(defaults: UserDefaults = .standard, access: ScreenAccess? = nil) {
+  @MainActor init(
+    defaults: UserDefaults = .standard, access: ScreenAccess? = nil,
+    loginService: LoginService = SMAppService.mainApp
+  ) {
+    self.loginService = loginService
     self.access = access ?? ScreenAccess()
     self.defaults = defaults
     func rgb(_ key: String, _ fallback: UInt32) -> UInt32 {
@@ -41,10 +128,20 @@ final class Preferences: ObservableObject {
     }
     self.borderRGB = rgb("borderRGB", Self.defaultBorder)
     self.inkRGB = rgb("inkRGB", Self.defaultInk)
-    self.shortcut =
-      defaults.data(forKey: "shortcut").flatMap {
-        try? JSONDecoder().decode(Shortcut.self, from: $0)
-      } ?? .initial
+    captureEnabled = defaults.object(forKey: "capture.enabled") as? Bool ?? true
+    transferEnabled = defaults.bool(forKey: "drop.enabled")
+    edgeEnabled = !defaults.bool(forKey: "drop.edgeDisabled")
+    directEnabled = !defaults.bool(forKey: "drop.directDisabled")
+    shortcuts = Dictionary(
+      uniqueKeysWithValues: ShortcutAction.allCases.map { action in
+        let saved = defaults.data(forKey: action.storage).flatMap {
+          try? JSONDecoder().decode(Shortcut.self, from: $0)
+        }
+        if let saved, (try? Shortcut.parse(saved.code, saved.menuFlags)) == saved {
+          return (action, saved)
+        }
+        return (action, action.initial)
+      })
     self.seconds = max(0, defaults.integer(forKey: "retention"))
   }
   static func period(_ n: Int) -> String {
@@ -58,34 +155,48 @@ final class Preferences: ObservableObject {
     defaults.set(n, forKey: "retention")
     onRetention()
   }
-  func setShortcut(_ new: Shortcut) {
-    guard saveShortcut(new) else {
+  func setShortcut(_ new: Shortcut, for action: ShortcutAction = .capture) {
+    errorAction = action
+    if let other = ShortcutAction.allCases.first(where: {
+      $0 != action && enabled($0) && shortcut($0) == new
+    }) {
+      error = "与「\(other.title)」重复，请换一个组合键。"
+      return
+    }
+    guard !enabled(action) || saveShortcut(action, new) else {
       error = "组合键已被占用，请换一个快捷键。"
       return
     }
-    shortcut = new
+    shortcuts[action] = new
     error = ""
-    defaults.set(try? JSONEncoder().encode(new), forKey: "shortcut")
+    defaults.set(try? JSONEncoder().encode(new), forKey: action.storage)
+    onFeaturesChanged()
   }
+
   func stopRecording() {
     if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
     keyMonitor = nil
-    recording = false
+    recordingAction = nil
   }
-  func record() {
-    if recording {
-      stopRecording()
-      return
-    }
-    recording = true
+
+  func record(_ action: ShortcutAction = .capture) {
+    let cancel = recordingAction == action
+    stopRecording()
+    if cancel { return }
+    recordingAction = action
     error = ""
     keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-      guard let self, self.recording else { return event }
+      guard let self, self.recordingAction == action else { return event }
       if event.isARepeat { return nil }
       self.stopRecording()
       if event.keyCode == 53 { return nil }
-      do { self.setShortcut(try Shortcut.parse(UInt32(event.keyCode), event.modifierFlags)) } catch
-      { self.error = error.localizedDescription }
+      do {
+        self.setShortcut(
+          try Shortcut.parse(UInt32(event.keyCode), event.modifierFlags), for: action)
+      } catch {
+        self.errorAction = action
+        self.error = error.localizedDescription
+      }
       return nil
     }
   }
@@ -100,33 +211,16 @@ final class Preferences: ObservableObject {
   window.isReleasedWhenClosed = false
   window.isRestorable = false
   window.titlebarAppearsTransparent = true
-  window.backgroundColor = SettingsColors.window
+  window.backgroundColor = .windowBackgroundColor
   window.contentView = view
   return window
-}
-
-// Use the same warm ivory and charcoal in the title bar and in SwiftUI.
-enum SettingsColors {
-  private static func adaptive(_ light: UInt32, _ dark: UInt32) -> NSColor {
-    NSColor(name: nil) { appearance in
-      let isDark = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
-      return NSColor(cgColor: srgb(isDark ? dark : light))!
-    }
-  }
-  static let window = adaptive(0xfbf5eb, 0x1d1c1d)
-  static let bottom = Color(nsColor: adaptive(0xf2e9dc, 0x171718))
-  static let panel = Color(nsColor: adaptive(0xfffdf9, 0x292829))
-  static let ink = Color(nsColor: adaptive(0x252425, 0xfbf5eb))
-  static let note = Color(nsColor: adaptive(0x706961, 0xbdb6ae))
-  static let rule = ink.opacity(0.11)
-  static let control = ink.opacity(0.065)
 }
 
 extension View {
   fileprivate func settingsControl() -> some View {
     self.font(.system(size: 12, weight: .medium))
       .fixedSize().padding(.horizontal, 11).frame(minWidth: 108, minHeight: 29)
-      .background(SettingsColors.control, in: RoundedRectangle(cornerRadius: 8))
+      .background(WindowColors.control, in: RoundedRectangle(cornerRadius: 8))
       .contentShape(Rectangle())
   }
 }
@@ -135,15 +229,12 @@ struct PreferencesView: View {
   @ObservedObject var model: Preferences
 
   private func group<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
-    let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
     return VStack(spacing: 0, content: content)
-      .background(SettingsColors.panel, in: shape)
-      .clipShape(shape)
-      .overlay(shape.strokeBorder(SettingsColors.rule, lineWidth: 0.75))
+      .background(WindowColors.panel, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
   }
 
   private var separator: some View {
-    Rectangle().fill(SettingsColors.rule).frame(height: 0.5)
+    Rectangle().fill(WindowColors.rule).frame(height: 1)
       .padding(.leading, 60).padding(.trailing, 16)
   }
 
@@ -154,11 +245,11 @@ struct PreferencesView: View {
       Image(systemName: icon)
         .font(.system(size: 16, weight: .medium))
         .frame(width: 32, height: 32)
-        .background(SettingsColors.control, in: RoundedRectangle(cornerRadius: 9))
+        .background(WindowColors.control, in: RoundedRectangle(cornerRadius: 9))
         .accessibilityHidden(true)
       VStack(alignment: .leading, spacing: 4) {
         Text(title).font(.system(size: 13, weight: .semibold))
-        Text(note).font(.system(size: 12)).foregroundStyle(SettingsColors.note)
+        Text(note).font(.system(size: 12)).foregroundStyle(WindowColors.note)
           .lineLimit(2).truncationMode(.middle).fixedSize(horizontal: false, vertical: true)
       }
       Spacer(minLength: 0)
@@ -166,25 +257,45 @@ struct PreferencesView: View {
     }.padding(.horizontal, 16).frame(minHeight: 66)
   }
 
-  private var shortcutButton: some View {
-    Button(action: model.record) {
+  private func shortcutButton(_ action: ShortcutAction) -> some View {
+    let key = model.shortcut(action)
+    let recording = model.recordingAction == action
+    return Button {
+      model.record(action)
+    } label: {
       HStack(spacing: 4) {
-        ForEach(
-          model.recording ? ["正在录制…"] : model.shortcut.modifiers + [model.shortcut.keyName],
-          id: \.self
-        ) { key in
-          Text(key)
+        ForEach(recording ? ["正在录制…"] : key.modifiers + [key.keyName], id: \.self) { part in
+          Text(part)
             .font(.system(size: 13, weight: .semibold, design: .rounded))
             .padding(.horizontal, 8).frame(minWidth: 29, minHeight: 28)
-            .foregroundStyle(SettingsColors.panel)
-            .background(SettingsColors.ink, in: RoundedRectangle(cornerRadius: 7))
+            .foregroundStyle(WindowColors.background)
+            .background(WindowColors.ink, in: RoundedRectangle(cornerRadius: 7))
         }
       }.contentShape(Rectangle())
     }
     .buttonStyle(.plain)
-    .accessibilityLabel(model.recording ? "取消录制" : "修改截图快捷键")
-    .accessibilityValue(model.recording ? "正在录制" : model.shortcut.description)
-    .help(model.recording ? "取消录制" : "录制截图快捷键")
+    .accessibilityLabel(recording ? "取消录制" : "修改「\(action.title)」快捷键")
+    .accessibilityValue(recording ? "正在录制" : key.description)
+    .help(recording ? "取消录制" : "录制「\(action.title)」快捷键")
+  }
+
+  @ViewBuilder private func shortcutRow(_ action: ShortcutAction, _ icon: String, _ hint: String)
+    -> some View
+  {
+    let editing = model.recordingAction == action
+    row(icon, action.title, editing ? "按下新组合键，按 Esc 取消" : hint) {
+      HStack(spacing: 14) {
+        if action != .direct || model.directEnabled { shortcutButton(action) }
+        if action == .direct {
+          Toggle("启用剪贴板直发", isOn: $model.directEnabled).labelsHidden().toggleStyle(.switch)
+        }
+      }
+    }
+    if model.errorAction == action && !model.error.isEmpty {
+      notice(model.error)
+    } else if model.conflicts.contains(action) {
+      notice("快捷键 \(model.shortcut(action).description) 已被占用，请点按按键重新录制。")
+    }
   }
 
   private func swatch(_ name: String, _ rgb: Binding<UInt32>) -> some View {
@@ -260,59 +371,134 @@ struct PreferencesView: View {
       .padding(.horizontal, 16).padding(.bottom, 12)
   }
 
-  var body: some View {
+  private var general: some View {
     VStack(spacing: 14) {
       group {
-        row("keyboard", "全局截图快捷键", model.recording ? "按下新组合键，按 Esc 取消" : "点按右侧按键即可修改") {
-          shortcutButton
+        row("viewfinder", "截图", model.captureEnabled ? "框选屏幕、标注并复制图片路径" : "开启后可用快捷键截图和标注") {
+          Toggle("截图", isOn: $model.captureEnabled).labelsHidden().toggleStyle(.switch)
         }
-        if !model.error.isEmpty { notice(model.error) }
         separator
-        row("paintpalette", "默认颜色", "选区边框不会出现在截图中") {
-          colorControls
+        row(
+          "paperplane", "局域网快传", model.transferEnabled ? "关闭后暂停收发，重新开启时自动续传" : "开启后可在同一局域网收发文件和文本"
+        ) {
+          Toggle("局域网快传", isOn: $model.transferEnabled).labelsHidden().toggleStyle(.switch)
         }
+      }
+      group {
+        row(
+          "power", "开机启动",
+          model.loginStatus == .requiresApproval
+            ? "请在系统设置的登录项中允许 Luma" : "登录后自动在菜单栏运行 Luma"
+        ) {
+          if model.loginStatus == .requiresApproval {
+            Button("打开登录项") { SMAppService.openSystemSettingsLoginItems() }
+          }
+          Toggle(
+            "开机启动",
+            isOn: Binding(
+              get: { model.loginStatus == .enabled }, set: model.setLogin)
+          ).labelsHidden().toggleStyle(.switch)
+        }
+        if !model.loginError.isEmpty { notice(model.loginError) }
+      }
+      if !model.conflicts.isEmpty {
+        notice("有快捷键被占用，请在对应的功能页修改。")
+      }
+    }
+  }
+
+  private func enableRow(_ name: String, _ binding: Binding<Bool>) -> some View {
+    HStack {
+      Text("\(name)已关闭").foregroundStyle(WindowColors.note)
+      Spacer()
+      Button("开启\(name)") { binding.wrappedValue = true }
+    }.font(.system(size: 12)).padding(.horizontal, 4)
+  }
+
+  private var capture: some View {
+    VStack(spacing: 14) {
+      if !model.captureEnabled { enableRow("截图", $model.captureEnabled) }
+      group {
+        shortcutRow(.capture, "keyboard", "点按右侧按键即可修改")
+        separator
+        row("paintpalette", "默认颜色", "选区边框不会出现在截图中") { colorControls }
       }
       group {
         row(
           "folder", "保存位置", (Library.standard.folder.path as NSString).abbreviatingWithTildeInPath
         ) {
-          Button(action: model.openFolder) {
-            Text("在访达中打开").settingsControl()
-          }.buttonStyle(.plain)
+          Button(action: model.openFolder) { Text("在访达中打开").settingsControl() }.buttonStyle(.plain)
         }
         separator
         row("clock.arrow.circlepath", "自动清理", "到期移至废纸篓，保留已修改的截图") {
           retentionMenu
         }
         if !model.cleanupNotice.isEmpty { notice(model.cleanupNotice) }
+        separator
         HStack(spacing: 12) {
           Image(systemName: "doc.on.clipboard").frame(width: 32).accessibilityHidden(true)
           Text("截图后自动复制文件路径，按 ⌘V 粘贴")
           Spacer()
-        }
-        .font(.system(size: 12)).foregroundStyle(SettingsColors.note)
-        .padding(.horizontal, 16).frame(height: 38)
-        .background { Rectangle().fill(SettingsColors.ink.opacity(0.035)) }
+        }.font(.system(size: 12)).foregroundStyle(WindowColors.note)
+          .padding(.horizontal, 16).frame(height: 38)
       }
-      ScreenAccessFooter(
-        access: model.access,
-        check: {
-          model.stopRecording()
-          model.checkAccess()
-        },
-        openSettings: {
-          model.stopRecording()
-          model.openPrivacy()
-        }, restart: model.restart)
+      if model.captureEnabled {
+        ScreenAccessFooter(
+          access: model.access,
+          check: {
+            model.stopRecording()
+            model.checkAccess()
+          },
+          openSettings: {
+            model.stopRecording()
+            model.openPrivacy()
+          },
+          restart: model.restart)
+      }
+    }
+  }
+
+  private var transfer: some View {
+    VStack(spacing: 14) {
+      if !model.transferEnabled { enableRow("快传", $model.transferEnabled) }
+      group {
+        shortcutRow(.panel, "keyboard", "打开后，拖入文件或按 ⌘V 发送")
+        separator
+        shortcutRow(.direct, "paperplane", "直接发送剪贴板内容给默认设备")
+        separator
+        row("rectangle.righthalf.inset.filled", "拖文件到屏幕右侧打开快传", "默认设备在线时，拖到面板上松手即发") {
+          Toggle("拖文件到屏幕右侧打开快传", isOn: $model.edgeEnabled).labelsHidden().toggleStyle(.switch)
+        }
+      }
+      group {
+        row(
+          "tray.and.arrow.down", "接收位置",
+          (QuickDrop.downloads.path as NSString).abbreviatingWithTildeInPath
+        ) {
+          Button(action: model.openInbox) { Text("在访达中打开").settingsControl() }.buttonStyle(.plain)
+        }
+      }
+      Text("关闭面板仍可接收。关闭快传后暂停收发，重新开启时自动续传。")
+        .font(.system(size: 12)).foregroundStyle(WindowColors.note)
+        .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 4)
+    }
+  }
+
+  var body: some View {
+    VStack(spacing: 16) {
+      Picker("设置分类", selection: $model.page) {
+        ForEach(SettingsPage.allCases) { page in Text(page.rawValue).tag(page) }
+      }.pickerStyle(.segmented).labelsHidden().frame(width: 248)
+      switch model.page {
+      case .general: general
+      case .capture: capture
+      case .transfer: transfer
+      }
     }
     .padding(.top, 12).padding(.bottom, 20).padding(.horizontal, 20)
     .frame(width: 518).fixedSize(horizontal: false, vertical: true)
-    .foregroundStyle(SettingsColors.ink)
-    .background(
-      LinearGradient(
-        colors: [Color(nsColor: SettingsColors.window), SettingsColors.bottom],
-        startPoint: .top, endPoint: .bottom)
-    )
+    .foregroundStyle(WindowColors.ink)
+    .background(WindowColors.background)
     .alert(
       "更改自动清理时间？",
       isPresented: Binding(get: { model.pending != nil }, set: { if !$0 { model.pending = nil } }),
