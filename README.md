@@ -2,24 +2,54 @@
 
 Luma 是一款常驻 macOS 菜单栏或 Windows 托盘的截图和局域网快传工具。框选、标注、按回车，Luma 会把截图保存为 PNG，并将**文件的绝对路径**复制到剪贴板，方便直接粘贴到终端、编辑器或聊天窗口。开启[局域网快传](#局域网快传)后，可以直接发送文件、文件夹、图片或文本。
 
+## 下载与安装
+
+[查看 v0.1.0 发布说明](https://github.com/zhuangqi/Luma/releases/tag/v0.1.0) · [所有版本](https://github.com/zhuangqi/Luma/releases)
+
+| 系统 | 下载 v0.1.0 | 安装方法 |
+| --- | --- | --- |
+| macOS 14 及以上，Apple 芯片 | [下载 DMG](https://github.com/zhuangqi/Luma/releases/download/v0.1.0/Luma-0.1.0-macOS-arm64.dmg) | 打开磁盘映像，将 Luma 拖入「应用程序」，再从「应用程序」打开。 |
+| Windows 10 / 11，x64 | [下载安装程序](https://github.com/zhuangqi/Luma/releases/download/v0.1.0/Luma-0.1.0-Windows-x64-Setup.exe) | 运行安装程序，完成后从开始菜单打开 Luma。 |
+
+macOS 应用和 DMG 均已使用 Developer ID 签名并通过 Apple 公证，DMG 已装订公证票据。Windows 安装程序和应用均未签名，系统可能提示发布者未知。
+
+<details>
+<summary>如何核对下载文件的 SHA-256 校验值？</summary>
+
+在下载目录中运行对应命令，将结果与 [SHA256SUMS.txt](https://github.com/zhuangqi/Luma/releases/download/v0.1.0/SHA256SUMS.txt) 中同名文件的校验值逐位比较，忽略大小写。若不一致，请勿安装。
+
+**macOS 终端**
+
+```sh
+shasum -a 256 Luma-0.1.0-macOS-arm64.dmg
+```
+
+**Windows PowerShell**
+
+```powershell
+(Get-FileHash -Algorithm SHA256 .\Luma-0.1.0-Windows-x64-Setup.exe).Hash
+```
+
+</details>
+
+## 开始使用
+
+按 **⌥A**（macOS）或 **Alt+A**（Windows）开始截图。Mac 首次截图时，请按提示[授予录屏权限](#mac-录屏权限)。如果快捷键已被占用，可在「设置 → 截图」中录制新组合键。
+
+关闭设置窗口后，Luma 仍会运行。Mac 用户可点菜单栏的眠猫图标打开菜单。Windows 用户可左键点托盘图标打开设置，右键打开快捷菜单。
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/settings-dark.png">
   <img src="docs/images/settings-light.png" width="518" alt="Luma 的通用设置，可分别开启截图、局域网快传和开机启动">
 </picture>
-
-## 开始使用
-
-首次使用请先按[构建与测试](#构建与测试)中的步骤从源码构建。
-
-**macOS 14 及以上**　打开 `build/Luma.app`。按 ⌥A，或点菜单栏的眠猫图标，选择「开始截图」。首次截图时，Luma 会通过 ScreenCaptureKit 按需请求访问。关闭设置窗口后，仍可从菜单栏打开设置或退出。
-
-**Windows 10 / 11 x64**　运行 `target\release\Luma.exe`，在 Mac 上交叉编译的版本位于 `build/Luma.exe`。左键点托盘图标打开设置，右键打开快捷菜单。关闭设置窗口后，Luma 驻留托盘。若默认按键已被其他工具使用，请在设置里录制新组合键，再点「保存设置」。
 
 **按需开启功能**　在「设置 → 通用」分别开关「截图」和「局域网快传」。新安装时只开启截图，升级保留已有选择。macOS 更改即时生效，Windows 点「保存设置」后生效。关闭某项会隐藏对应的菜单入口并释放快捷键。两项都关闭，仍可打开设置或退出。
 
 **打开文件夹**　两项都开启时，在菜单栏或托盘菜单的「打开文件夹」里选「截图文件夹」或「快传接收文件夹」。只开启一项时直接打开对应目录。也可以从「设置 → 截图」或「设置 → 快传」访问各自的文件夹。
 
 **开机启动**　默认关闭。在「设置 → 通用」打开「开机启动」，Windows 上还需点击「保存设置」。下次登录当前账户时，Luma 会自动驻留菜单栏或托盘。如果 macOS 提示需要批准，点击「打开登录项」并允许 Luma 运行。
+
+### 截图与标注
 
 1. 用快捷键或菜单栏、托盘菜单中的「开始截图」冻结画面。拖动鼠标框选区域。
 2. 松开后默认进入矩形工具。继续拖动可画多个空心矩形。选颜色或点粗细按钮会保留当前工具。
@@ -93,17 +123,19 @@ Luma 是一款常驻 macOS 菜单栏或 Windows 托盘的截图和局域网快�
 
 - 打开设置和切回 Luma 时只做系统预检。系统已允许录屏或检查成功时，设置页会自动收起权限提示。权限待确认时，可在「设置 → 截图」底部点「检查权限」，也可直接用快捷键或菜单栏发起截图。单独检查权限不会截取或保存画面。
 - 若显示「录屏权限未生效」，点「系统设置」，在「隐私与安全 → 录屏与系统录音」中开启 Luma。返回后若提示已消失，可以直接截图。若仍有提示，点「重新检查」或「重启 Luma」后再试。
-- 如果刚更换签名，列表中已开的开关可能对应旧版本。重启仍无效时，仅移除旧的 Luma 条目，重新添加项目里的 `build/Luma.app`，按系统提示开启并重启。应用不会读写隐私数据库或重置其他应用的授权。
+- 如果刚更换签名，列表中已开的开关可能对应旧版本。重启仍无效时，仅移除旧的 Luma 条目，重新添加当前使用的 Luma（安装版位于 `/Applications/Luma.app`，本地构建版位于项目的 `build/Luma.app`），按系统提示开启并重启。应用不会读写隐私数据库或重置其他应用的授权。
 - 开发期间保持应用标识和签名身份稳定。苹果技术支持说明了[临时签名与隐私权限的问题](https://developer.apple.com/forums/thread/751658)。
 
 ## 构建与测试
 
-两个平台都需要稳定版 Rust 工具链（1.85 或更新版本）。先获取项目源码。
+使用[发布版安装包](#下载与安装)可跳过本节。从源码构建时，两个平台都需要稳定版 Rust 工具链（1.85 或更新版本）。以下命令默认获取主分支源码。
 
 ```sh
 git clone https://github.com/zhuangqi/Luma.git
 cd Luma
 ```
+
+如需构建与发布版对应的源码，在项目目录运行 `git switch --detach v0.1.0`。
 
 ### macOS
 
@@ -118,7 +150,7 @@ make transfer-test  # 本机回环测试发现、配对、断线、进程退出�
 
 - 只构建应用可运行 `make macos`。默认使用环境中的 Rust 工具链。若存在 `.toolchain/cargo/bin/cargo`，Make 会优先使用项目本地工具链。
 - `make test` 运行 Rust 测试及 Swift 与 Rust 接口、渲染、PNG、文件登记、偏好设置、录屏预检与实际访问不一致等回归测试。`make ui-test` 需要已登录的 macOS 桌面，使用合成画面、临时快捷键和独立剪贴板，并验证深浅色设置窗口在授权、撤销和重新检查时的布局。测试预览位于 `build/test-*.png`。
-- 生成的 Mac 应用以本机 CPU 架构为目标。本地身份在 `.toolchain/signing-identity` 中单独指定，内容为一行代码签名证书名称或指纹。此文件被 Git 忽略，不包含私钥。也可使用 `make macos SIGN_IDENTITY="证书名称"` 指定签名。没有配置的新项目默认使用临时签名，重新构建可能需要重新授权。已有开发者签名时，配置缺失或无效会阻止静默降级。此构建用于本机，未向 Apple 发送时间戳或公证请求。
+- 生成的 Mac 应用以本机 CPU 架构为目标。本地身份在 `.toolchain/signing-identity` 中单独指定，内容为一行代码签名证书名称或指纹。此文件被 Git 忽略，不包含私钥。也可使用 `make macos SIGN_IDENTITY="证书名称"` 指定签名。没有配置的新项目默认使用临时签名，重新构建可能需要重新授权。已有开发者签名时，配置缺失或无效会阻止静默降级。本地 `make macos` 不会请求 Apple 时间戳或提交公证。
 - 更换图标时替换 `assets/Luma.png` 和菜单栏单色模板 `assets/MenuBar.svg` 后执行 `make macos windows`。构建脚本按图标内容命名 macOS 资源，生成全新的签名应用包和 Windows ICO。调试时请只启动项目中的 `build/Luma.app`，避免用同一个应用标识运行多个版本。
 
 ### Windows x64
