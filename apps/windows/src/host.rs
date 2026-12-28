@@ -1,6 +1,8 @@
+mod cleanup;
 use crate::{
     dispatch::dispatch,
     editor::{Decision, Editor},
+    notifications::{self, Notifications},
     quick_drop::{self, DropPanel},
     settings::*,
     theme::system::{SystemTheme, COLORS_CHANGED},
@@ -15,11 +17,7 @@ use std::{
 use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_SINGLETHREADED};
 use windows_sys::Win32::{
     Foundation::*,
-    Graphics::{
-        Dwm::DwmFlush,
-        Gdi::*,
-        GdiPlus::{GdiplusShutdown, GdiplusStartup, GdiplusStartupInput},
-    },
+    Graphics::{Dwm::DwmFlush, Gdi::*},
     System::{Com::*, LibraryLoader::GetModuleHandleW},
     UI::{Controls::*, HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
 };
@@ -33,6 +31,7 @@ const OVERLAY_CLASS: &str = "Luma.Capture.Overlay.1";
 thread_local! {
     static APP:RefCell<Option<App>>=const{RefCell::new(None)};
     static THEME_DIRTY:Cell<bool>=const{Cell::new(false)};
+    static DROP_DIRTY:Cell<bool>=const{Cell::new(false)};
 }
 
 // A control can also be repainted synchronously from a modal message.
@@ -63,6 +62,8 @@ fn into_array(dst: &mut [u16], text: &str) {
 }
 struct App {
     theme: SystemTheme,
+    notifications: Option<Notifications>,
+    balloon_command: Cell<Option<u32>>,
     drop_panel: DropPanel,
     settings: Settings,
     lib: Library,
@@ -72,6 +73,8 @@ struct App {
     icon: HICON,
     taskbar: u32,
     busy: bool,
+    quit_after_save: bool,
+    cleanup: cleanup::Cleanup,
     preparing: bool,
     latest: Option<PathBuf>,
     tx: mpsc::Sender<Result<luma_core::Saved, String>>,
@@ -93,6 +96,7 @@ impl App {
         };
         into_array(&mut data.szTip, "Luma · 截图与快传");
         if let Some(text) = msg {
+            self.balloon_command.set(None);
             data.uFlags = NIF_INFO;
             into_array(&mut data.szInfoTitle, "Luma");
             into_array(&mut data.szInfo, text);
@@ -182,16 +186,8 @@ impl App {
         }
     }
     unsafe fn sweep(&mut self) {
-        KillTimer(self.hwnd(), EXPIRY);
-        let ttl = self.settings.config.ttl();
-        if ttl == 0 {
-            return;
-        }
-        let report = luma_core::sweep(&self.lib.root, &self.lib.receipts(), ttl, |p| recycle(p));
-        if report.next_secs > 0 {
-            let ms = report.next_secs.saturating_mul(1000).min(86400000) as u32;
-            SetTimer(self.hwnd(), EXPIRY, ms, None);
-        }
+        self.cleanup
+            .refresh(self.hwnd(), &self.lib, self.settings.config.ttl());
     }
     unsafe fn start(&mut self) {
         if !self.settings.config.capture || self.busy || self.preparing || self.editor.is_some() {
@@ -274,6 +270,7 @@ impl App {
             return;
         };
         self.busy = false;
+        let quit = std::mem::take(&mut self.quit_after_save);
         match result {
             Ok(saved) => {
                 let copied = copy_path(self.hwnd(), &saved.path);
@@ -289,7 +286,12 @@ impl App {
                     "已复制文件路径，按 Ctrl+V 粘贴。"
                 };
                 self.tray(NIM_MODIFY, Some(text));
-                self.sweep();
+                if quit {
+                    self.command(QUIT as usize);
+                } else if saved.tracked {
+                    self.cleanup
+                        .schedule(self.hwnd(), self.settings.config.ttl());
+                }
             }
             Err(e) => message(self.hwnd(), &format!("无法保存截图。\n{e}")),
         }
@@ -341,7 +343,8 @@ impl App {
                     }
                 }
             }
-            QUIT if !self.busy => {
+            QUIT if self.busy => self.quit_after_save = true,
+            QUIT => {
                 self.tray(NIM_DELETE, None);
                 PostQuitMessage(0);
             }
@@ -416,12 +419,7 @@ impl App {
             COLORS_CHANGED => {}
             WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC | WM_CTLCOLORLISTBOX | WM_CTLCOLORBTN
             | WM_NOTIFY => return self.settings.control_message(msg, w, l, self.theme.colors),
-            quick_drop::UPDATE => {
-                let notice = self.drop_panel.refresh();
-                if !notice.is_empty() {
-                    self.tray(NIM_MODIFY, Some(&notice));
-                }
-            }
+            quick_drop::UPDATE => {}
             WM_HOTKEY => {
                 if let Some(action) = self.settings.hot_action(w as i32) {
                     if self.settings.record_hotkey(action) {
@@ -472,6 +470,12 @@ impl App {
             TRAY => match l as u32 {
                 WM_LBUTTONUP => self.show(),
                 WM_RBUTTONUP => self.menu(),
+                NIN_BALLOONUSERCLICK => {
+                    if let Some(command) = self.balloon_command.take() {
+                        self.command(command as usize);
+                    }
+                }
+                NIN_BALLOONTIMEOUT | NIN_BALLOONHIDE => self.balloon_command.set(None),
                 _ => {}
             },
             _ if msg == self.taskbar && msg != 0 => {
@@ -494,6 +498,9 @@ unsafe extern "system" fn procedure(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> 
     {
         THEME_DIRTY.set(true);
     }
+    if msg == quick_drop::UPDATE {
+        DROP_DIRTY.set(true);
+    }
     let result = APP.with(|slot| {
         dispatch(
             slot,
@@ -504,6 +511,47 @@ unsafe extern "system" fn procedure(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> 
                 }
                 if app.busy {
                     app.saved();
+                }
+                if app
+                    .cleanup
+                    .poll(app.hwnd(), &app.lib, app.settings.config.ttl())
+                {
+                    app.tray(NIM_MODIFY, Some("部分截图暂时无法移至回收站，稍后会重试。"));
+                }
+                if DROP_DIRTY.replace(false) {
+                    let (feedback, arrivals) = app.drop_panel.refresh();
+                    if !feedback.is_empty() {
+                        app.tray(NIM_MODIFY, Some(&feedback));
+                    }
+                    for arrival in arrivals {
+                        if app
+                            .notifications
+                            .as_mut()
+                            .and_then(|n| n.show(&arrival))
+                            .is_none()
+                        {
+                            // Legacy balloons have no per-notification arguments.
+                            // Only offer a fixed destination, never the last file.
+                            use luma_core::transfer::Arrival;
+                            let (message, command) = match arrival {
+                                Arrival::Files { message, .. } => (message, quick_drop::INBOX),
+                                Arrival::Text { message } => (message, quick_drop::OPEN),
+                            };
+                            if app.tray(NIM_MODIFY, Some(&message)) {
+                                app.balloon_command.set(Some(command));
+                            }
+                        }
+                    }
+                }
+                while let Some(action) = app.notifications.as_ref().and_then(Notifications::next) {
+                    match action {
+                        notifications::Action::Panel => app.command(quick_drop::OPEN as usize),
+                        notifications::Action::Inbox(item) => {
+                            if !app.drop_panel.reveal(&item) {
+                                app.command(quick_drop::INBOX as usize);
+                            }
+                        }
+                    }
                 }
             },
         )
@@ -582,6 +630,8 @@ unsafe fn init(instance: HINSTANCE, lib: Library) -> Option<App> {
     let taskbar = RegisterWindowMessageW(wide("TaskbarCreated").as_ptr());
     let (tx, rx) = mpsc::channel();
     Some(App {
+        notifications: None,
+        balloon_command: Cell::new(None),
         theme,
         drop_panel,
         settings,
@@ -592,6 +642,8 @@ unsafe fn init(instance: HINSTANCE, lib: Library) -> Option<App> {
         icon,
         taskbar,
         busy: false,
+        quit_after_save: false,
+        cleanup: cleanup::Cleanup::default(),
         preparing: false,
         latest: None,
         tx,
@@ -600,8 +652,12 @@ unsafe fn init(instance: HINSTANCE, lib: Library) -> Option<App> {
 }
 
 pub unsafe fn run() {
+    let activated = notifications::startup();
     let existing = FindWindowW(wide(MAIN_CLASS).as_ptr(), null());
     if !existing.is_null() {
+        if activated {
+            return;
+        }
         PostMessageW(existing, WM_COMMAND, SETTINGS as usize, 0);
         return;
     }
@@ -609,24 +665,20 @@ pub unsafe fn run() {
         message(null_mut(), "无法访问用户图片文件夹。");
         return;
     };
+    let Some(graphics) = crate::graphics::GdiPlus::start() else {
+        message(null_mut(), "无法启动绘图组件。");
+        return;
+    };
     let com = CoInitializeEx(null_mut(), COINIT_APARTMENTTHREADED as u32);
     InitCommonControlsEx(&INITCOMMONCONTROLSEX {
         dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
         dwICC: ICC_HOTKEY_CLASS | ICC_STANDARD_CLASSES,
     });
-    let mut token = 0;
-    let gdip = GdiplusStartupInput {
-        GdiplusVersion: 1,
-        ..Default::default()
-    };
-    if GdiplusStartup(&mut token, &gdip, null_mut()) != 0 {
-        message(null_mut(), "无法启动绘图组件。");
-        return;
-    }
     let winrt = RoInitialize(RO_INIT_SINGLETHREADED).is_ok();
-    if let Some(app) = init(GetModuleHandleW(null()), lib) {
+    if let Some(mut app) = init(GetModuleHandleW(null()), lib) {
         let h = app.hwnd();
-        let show = !app.tray(NIM_ADD, None) || app.settings.show_on_launch;
+        app.notifications = Notifications::connect(h);
+        let show = !app.tray(NIM_ADD, None) || (app.settings.show_on_launch && !activated);
         APP.with(|slot| *slot.borrow_mut() = Some(app));
         if show {
             PostMessageW(h, WM_COMMAND, SETTINGS as usize, 0);
@@ -659,7 +711,7 @@ pub unsafe fn run() {
     if winrt {
         RoUninitialize();
     }
-    GdiplusShutdown(token);
+    drop(graphics);
     if com >= 0 {
         CoUninitialize();
     }

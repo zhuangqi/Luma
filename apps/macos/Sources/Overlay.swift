@@ -42,6 +42,7 @@ final class CaptureView: NSView {
   private let frameLine = CAShapeLayer()
   private let handles = CAShapeLayer()
   private let ink = CALayer()
+  private let strokes = CALayer()
   private let cropMask = CAShapeLayer()
   private let hint = NSTextField(labelWithString: "")
   let toolbar: CaptureToolbar
@@ -74,6 +75,8 @@ final class CaptureView: NSView {
     shade.fillRule = .evenOdd
     cropMask.frame = bounds
     ink.mask = cropMask
+    strokes.frame = bounds
+    ink.addSublayer(strokes)
     // One physical pixel of contrast keeps the outline readable on mixed backgrounds.
     let (r, g, b) = (borderRGB >> 16, (borderRGB >> 8) & 255, borderRGB & 255)
     let light = 299 * r + 587 * g + 114 * b >= 140_000
@@ -113,13 +116,19 @@ final class CaptureView: NSView {
     if !toolbar.isHidden { addCursorRect(toolbar.frame, cursor: .arrow) }
   }
 
-  private func updateMarks(_ s: LumaState, rebuild: Bool) {
-    if rebuild {
-      for mark in marks { mark.removeFromSuperlayer() }
-      marks.removeAll(keepingCapacity: true)
+  private func updateMarks(_ s: LumaState) {
+    // Move a single layer behind the crop mask. On release, reuse its children
+    // and rebuild each path once at the committed pixel coordinates.
+    if dragHit == 16 {
+      let delta = luma_preview_offset(model.raw)
+      strokes.setAffineTransform(
+        CGAffineTransform(translationX: delta.x / model.sx, y: delta.y / model.sy))
+      if s.idle == 0 { return }
     }
     while marks.count > s.count { marks.removeLast().removeFromSuperlayer() }
-    let first = max(0, marks.count - (s.idle == 0 && dragHit == 32 ? 1 : 0))
+    var first = marks.count
+    if dragHit == 16 { first = 0 }
+    if dragHit == 32 && first == s.count && first > 0 { first -= 1 }
     for i in first..<s.count {
       let shape: CAShapeLayer
       if i >= marks.count {
@@ -129,7 +138,7 @@ final class CaptureView: NSView {
         shape.lineCap = .round
         shape.lineJoin = .round
         shape.contentsScale = model.sx
-        ink.addSublayer(shape)
+        strokes.addSublayer(shape)
         marks.append(shape)
       } else {
         shape = marks[i]
@@ -141,7 +150,7 @@ final class CaptureView: NSView {
       shape.strokeColor = srgb(stroke.rgb)
     }
   }
-  func refresh(rebuild: Bool = false) {
+  func refresh() {
     let s = model.state
     let a = model.selection
     let exists = s.area.valid
@@ -165,7 +174,7 @@ final class CaptureView: NSView {
       }
     }
     handles.path = dots
-    updateMarks(s, rebuild: rebuild)
+    updateMarks(s)
     hint.isHidden = toolbarHidden || (exists && s.idle == 0 && dragHit == 32)
     if !hint.isHidden {
       let label =
@@ -290,13 +299,14 @@ final class CaptureView: NSView {
   override func mouseDragged(with event: NSEvent) {
     guard mouseIsDown else { return }
     luma_drag(model.raw, model.pixel(point(event)))
-    refresh(rebuild: dragHit == 16)
+    refresh()
   }
   override func mouseUp(with event: NSEvent) {
     guard mouseIsDown else { return }
     mouseIsDown = false
     luma_up(model.raw, model.pixel(point(event)))
-    refresh(rebuild: dragHit == 16 || dragHit == 32)
+    refresh()
+    dragHit = 0
   }
   override func rightMouseDown(with event: NSEvent) { action(.cancel) }
   override func mouseMoved(with event: NSEvent) {

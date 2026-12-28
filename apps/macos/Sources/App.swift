@@ -17,6 +17,34 @@ enum AppActivity {
   }
 }
 
+// A new receipt only adds a deadline. Older screenshots and failed trash
+// operations may already need an earlier wake-up.
+@MainActor
+final class CleanupSchedule {
+  private(set) var timer: Timer?
+
+  func cancel() {
+    timer?.invalidate()
+    timer = nil
+  }
+
+  func schedule(after seconds: UInt64, action: @escaping @MainActor () -> Void) {
+    guard seconds > 0 else { return }
+    let due = Date(timeIntervalSinceNow: TimeInterval(seconds))
+    if let timer, timer.isValid, timer.fireDate <= due { return }
+    cancel()
+    let next = Timer(fire: due, interval: 0, repeats: false) { [weak self] fired in
+      MainActor.assumeIsolated {
+        guard let self, self.timer === fired else { return }
+        self.timer = nil
+        action()
+      }
+    }
+    timer = next
+    RunLoop.main.add(next, forMode: .common)
+  }
+}
+
 @MainActor
 final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
   private let prefs = Preferences()
@@ -29,11 +57,20 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
   private var activity = AppActivity.idle
   private var activation = 0
   private let toast = Toast()
-  private var cleanupTimer: Timer?
+  private let cleanup = CleanupSchedule()
   private var cleanupWork: Progress?
+  private let cleanupIO = DispatchQueue(label: "app.luma.capture.cleanup", qos: .utility)
   private let io = DispatchQueue(label: "app.luma.capture.io", qos: .userInitiated)
   private var lastURL: URL?
   private let drop = QuickDrop()
+
+  private let notifications = TransferNotifications()
+  private var transferWasEnabled: Bool?
+
+  func applicationWillFinishLaunching(_ notification: Notification) {
+    notifications.install(drop)
+    drop.notifications = notifications
+  }
 
   func applicationDidFinishLaunching(_ n: Notification) {
     if let name = Bundle.main.object(forInfoDictionaryKey: "CFBundleIconFile") as? String,
@@ -85,6 +122,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     NotificationCenter.default.addObserver(
       self, selector: #selector(screensChanged),
       name: NSApplication.didChangeScreenParametersNotification, object: nil)
+    NotificationCenter.default.addObserver(
+      self, selector: #selector(sweep), name: .NSSystemClockDidChange, object: nil)
     let first = !UserDefaults.standard.bool(forKey: "welcomed")
     if let conflict = ShortcutAction.allCases.first(where: { prefs.conflicts.contains($0) }) {
       prefs.page = conflict == .capture ? .capture : .transfer
@@ -104,6 +143,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     activity.requestTermination()
   }
   func applicationWillTerminate(_ notification: Notification) {
+    cleanup.cancel()
+    cleanupWork?.cancel()
     keys.unregisterAll()
     drop.stop()
   }
@@ -129,6 +170,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
   private var lastCaptureEnabled: Bool?
   private func updateFeatures() {
+    if transferWasEnabled == false && prefs.transferEnabled { notifications.requestIfNeeded() }
+    transferWasEnabled = prefs.transferEnabled
     prefs.conflicts = keys.update(prefs.requestedShortcuts)
     drop.configure(
       enabled: prefs.transferEnabled, edge: prefs.edgeEnabled,
@@ -419,7 +462,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             NSApp.reply(toApplicationShouldTerminate: quit)
             return
           }
-          if saved.tracked { self.sweep() } else { self.prefs.cleanupNotice = "本次截图未能登记，将自动保留。" }
+          if !saved.tracked {
+            self.prefs.cleanupNotice = "本次截图未能登记，将自动保留。"
+          } else if self.prefs.captureEnabled {
+            self.scheduleSweep(after: UInt64(self.prefs.seconds))
+          }
         }
       } catch {
         DispatchQueue.main.async {
@@ -442,9 +489,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     activation += 1
     if !overlay.isEmpty { dismiss() }
   }
-  private func sweep() {
-    cleanupTimer?.invalidate()
-    cleanupTimer = nil
+  private func scheduleSweep(after seconds: UInt64) {
+    cleanup.schedule(after: seconds) { [weak self] in self?.sweep() }
+  }
+  @objc private func sweep() {
+    cleanup.cancel()
     cleanupWork?.cancel()
     cleanupWork = nil
     let seconds = prefs.seconds
@@ -452,7 +501,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     guard prefs.captureEnabled, seconds > 0 else { return }
     let work = Progress(totalUnitCount: 1)
     cleanupWork = work
-    io.async { [weak self] in
+    cleanupIO.async { [weak self] in
       guard let self, !work.isCancelled else { return }
       let result = Library.standard.sweep(seconds: UInt64(seconds), progress: work)
       DispatchQueue.main.async { [self] in
@@ -463,13 +512,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
           self.lastURL = nil
           self.updateMenu()
         }
-        if result.next_secs > 0 {
-          self.cleanupTimer = Timer.scheduledTimer(
-            withTimeInterval: TimeInterval(result.next_secs), repeats: false
-          ) { [weak self] _ in
-            Task { @MainActor in self?.sweep() }
-          }
-        }
+        self.scheduleSweep(after: result.next_secs)
       }
     }
   }

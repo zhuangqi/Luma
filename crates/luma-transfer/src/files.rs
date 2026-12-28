@@ -6,8 +6,11 @@ pub const MAX_TEXT: usize = 4 * 1024 * 1024;
 pub const MAX_IMAGE: usize = 128 * 1024 * 1024;
 const MAX_DEPTH: usize = 48;
 const MAX_ENTRIES: usize = 100_000;
+const MAX_NAME: usize = 240;
+// Only filenames generated locally by unique() can carry a " (999)" suffix.
+const MAX_SAVED_NAME: usize = MAX_NAME + 6;
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 enum Entry {
     File(String, u64),
     Folder(String),
@@ -16,23 +19,37 @@ enum Entry {
     Done,
 }
 
+fn frame_size(size: usize) -> io::Result<[u8; 4]> {
+    Ok(u32::try_from(size)
+        .map_err(|_| err("消息过长"))?
+        .to_be_bytes())
+}
 pub fn write_frame(w: &mut dyn Write, bytes: &[u8]) -> io::Result<()> {
-    w.write_all(&(u32::try_from(bytes.len()).map_err(|_| err("消息过长"))?).to_be_bytes())?;
+    w.write_all(&frame_size(bytes.len())?)?;
     w.write_all(bytes)
 }
-pub fn read_frame(r: &mut (impl Read + ?Sized), limit: usize) -> io::Result<Vec<u8>> {
+fn read_size(r: &mut (impl Read + ?Sized), limit: usize) -> io::Result<usize> {
     let mut n = [0; 4];
     r.read_exact(&mut n)?;
     let size = u32::from_be_bytes(n) as usize;
     if size > limit {
         return Err(err("超出消息上限"));
     }
-    let mut data = vec![0; size];
+    Ok(size)
+}
+pub fn read_frame(r: &mut (impl Read + ?Sized), limit: usize) -> io::Result<Vec<u8>> {
+    let mut data = vec![0; read_size(r, limit)?];
     r.read_exact(&mut data)?;
     Ok(data)
 }
-fn header(w: &mut dyn Write, item: Entry) -> io::Result<()> {
-    write_frame(w, &serde_json::to_vec(&item)?)
+fn header(packet: &mut Vec<u8>, item: &Entry) -> io::Result<()> {
+    // Reserve the length prefix and reuse one allocation across the tree.
+    packet.clear();
+    packet.extend_from_slice(&[0; 4]);
+    serde_json::to_writer(&mut *packet, item)?;
+    let size = frame_size(packet.len() - 4)?;
+    packet[..4].copy_from_slice(&size);
+    Ok(())
 }
 // Validate the same open source and its pathname before releasing the digest
 // that permits the receiver to publish the file. This also covers time asleep.
@@ -55,7 +72,10 @@ pub(super) fn unchanged(before: &fs::Metadata, after: &fs::Metadata) -> bool {
         && before.modified().ok() == after.modified().ok()
         && before.created().ok() == after.created().ok()
 }
-fn valid(name: &str) -> io::Result<()> {
+pub fn valid_received_name(name: &str) -> bool {
+    valid(name, MAX_SAVED_NAME).is_ok()
+}
+fn valid(name: &str, limit: usize) -> io::Result<()> {
     let base = name
         .split('.')
         .next()
@@ -63,7 +83,7 @@ fn valid(name: &str) -> io::Result<()> {
         .trim_end()
         .to_ascii_uppercase();
     if name.is_empty()
-        || name.len() > 240
+        || name.len() > limit
         || name.ends_with(['.', ' '])
         || name.chars().any(|c| {
             c.is_control()
@@ -89,7 +109,7 @@ fn unique(
     name: &str,
     mut create: impl FnMut(&Path) -> io::Result<()>,
 ) -> io::Result<PathBuf> {
-    valid(name)?;
+    valid(name, MAX_NAME)?;
     let p = Path::new(name);
     for n in 0..1000 {
         let path = if n == 0 {
@@ -107,18 +127,26 @@ fn unique(
     Err(err("同名文件过多"))
 }
 
+type BitmapEncoder = Box<dyn FnOnce(&[u8]) -> io::Result<Vec<u8>> + Send + Sync>;
 pub enum Payload {
-    Bitmap(Vec<u8>, fn(&[u8]) -> io::Result<Vec<u8>>),
+    Bitmap(Vec<u8>, BitmapEncoder),
     Paths(Vec<PathBuf>),
     Image(Vec<u8>),
     Text(String),
 }
+impl Payload {
+    /// Queue the original bitmap before running platform conversion. This
+    /// fixes its recipient and applies the same limits and cancellation as PNG.
+    pub fn bitmap(
+        bytes: Vec<u8>,
+        encode: impl FnOnce(&[u8]) -> io::Result<Vec<u8>> + Send + Sync + 'static,
+    ) -> Self {
+        Self::Bitmap(bytes, Box::new(encode))
+    }
+}
 // The transport can check that a staged file has not been edited or replaced
 // during a disconnected interval, without stat calls for every data block.
 pub trait InboxStream: Read {
-    fn accept_text(&mut self, _text: &str) -> io::Result<Option<resume::Key>> {
-        Ok(None)
-    }
     fn initial(&mut self) -> Checkpoint {
         Checkpoint::default()
     }
@@ -177,14 +205,15 @@ impl<'a> Pump<'a> {
         let mut packet = vec![];
         match body {
             Plan::Text(text) => {
-                header(&mut packet, Entry::Text)?;
-                write_frame(&mut packet, text)?;
+                header(&mut packet, &Entry::Text)?;
+                packet.extend_from_slice(&frame_size(text.len())?);
                 suffix(w, &mut skip, &packet)?;
+                suffix(w, &mut skip, text)?;
             }
             Plan::Image(bytes) => {
                 header(
                     &mut packet,
-                    Entry::File("Luma.png".into(), bytes.len() as u64),
+                    &Entry::File("Luma.png".into(), bytes.len() as u64),
                 )?;
                 suffix(w, &mut skip, &packet)?;
                 self.file_data(
@@ -198,8 +227,7 @@ impl<'a> Pump<'a> {
             }
             Plan::Files(entries) => {
                 for entry in entries {
-                    packet.clear();
-                    header(&mut packet, entry.item.clone())?;
+                    header(&mut packet, &entry.item)?;
                     suffix(w, &mut skip, &packet)?;
                     if let Entry::File(name, size) = &entry.item {
                         if skip_complete(&mut skip, *size) {
@@ -224,8 +252,7 @@ impl<'a> Pump<'a> {
                 }
             }
         }
-        packet.clear();
-        header(&mut packet, Entry::Done)?;
+        header(&mut packet, &Entry::Done)?;
         suffix(w, &mut skip, &packet)?;
         if skip != 0 {
             return Err(err("无效的断点位置"));
@@ -287,12 +314,15 @@ impl<'a> Pump<'a> {
         cp: &mut Checkpoint,
     ) -> io::Result<Receipt> {
         let mut dir = cp.directory(root)?;
+        let mut header = [0; 2048];
         loop {
             if cp.part.is_some() {
                 self.finish_file(r, &dir, cp)?;
                 continue;
             }
-            let item: Entry = serde_json::from_slice(&read_frame(r, 2048)?)?;
+            let len = read_size(r, header.len())?;
+            r.read_exact(&mut header[..len])?;
+            let item: Entry = serde_json::from_slice(&header[..len])?;
             if matches!(item, Entry::Done)
                 && cp.stack.is_empty()
                 && (cp.receipt.items > 0 || cp.receipt.text.is_some())
@@ -324,12 +354,11 @@ impl<'a> Pump<'a> {
                     self.tick(&name, 0, 0)?;
                     dir = unique(&dir, &name, |p| fs::create_dir(p))?;
                     cp.record(&dir);
-                    cp.stack
-                        .push((basename(&dir)?, FileId::of(&dir.symlink_metadata()?)));
+                    cp.stack.push((basename(&dir)?, FileId::at(&dir)?.1));
                     r.save(cp)?;
                 }
                 Entry::File(name, size) => {
-                    valid(&name)?;
+                    valid(&name, MAX_NAME)?;
                     if size > i64::MAX as u64 {
                         return Err(err("文件过大"));
                     }
@@ -342,7 +371,7 @@ impl<'a> Pump<'a> {
                         name,
                         size,
                         staging: basename(&path)?,
-                        identity: FileId::of(&f.metadata()?),
+                        identity: FileId::opened(&f)?.1,
                         pos: 0,
                         last: None,
                         chain: [0; 32],
@@ -365,13 +394,13 @@ impl<'a> Pump<'a> {
         let part = cp.part.as_ref().unwrap();
         let tmp = part.path(dir)?;
         if let Some(target) = &part.publishing {
-            valid(target)?;
+            valid(target, MAX_SAVED_NAME)?;
             let final_path = dir.join(target);
             // A crash after no-clobber publication but before the next record
             // must not create an extra numbered copy.
             if !tmp.try_exists()? {
-                let meta = final_path.symlink_metadata()?;
-                if !part.owns(&meta) || meta.len() != part.size {
+                let (meta, id) = FileId::at(&final_path)?;
+                if !part.owns(&meta, &id) || meta.len() != part.size {
                     return Err(err("已保存文件已更改"));
                 }
                 cp.part = None;
@@ -380,12 +409,13 @@ impl<'a> Pump<'a> {
                 return Ok(());
             }
         }
-        if !part.owns(&tmp.symlink_metadata()?) {
+        let (meta, id) = FileId::at(&tmp)?;
+        if !part.owns(&meta, &id) {
             return Err(err("断点临时文件已被替换"));
         }
         let mut f = fs::OpenOptions::new().read(true).write(true).open(&tmp)?;
-        let meta = f.metadata()?;
-        if !part.owns(&meta) || meta.len() < part.pos || meta.len() > part.size {
+        let (meta, id) = FileId::opened(&f)?;
+        if !part.owns(&meta, &id) || meta.len() < part.pos || meta.len() > part.size {
             return Err(err("断点文件大小异常"));
         }
         let size = part.size;
@@ -469,8 +499,8 @@ impl<'a> Pump<'a> {
                 f.set_len(part.pos)?;
                 f.sync_data()?;
                 drop(f);
-                let meta = tmp.symlink_metadata()?;
-                if part.owns(&meta) && meta.len() == part.pos {
+                let (meta, id) = FileId::at(&tmp)?;
+                if part.owns(&meta, &id) && meta.len() == part.pos {
                     part.version = Some(Version::of(&meta)?);
                     r.persist(cp)?;
                 }
@@ -479,8 +509,8 @@ impl<'a> Pump<'a> {
         }
         drop(f);
         r.stage(None);
-        let saved = tmp.symlink_metadata()?;
-        if !cp.part.as_ref().unwrap().owns(&saved) || saved.len() != size {
+        let (saved, id) = FileId::at(&tmp)?;
+        if !cp.part.as_ref().unwrap().owns(&saved, &id) || saved.len() != size {
             return Err(err("临时文件已更改，无法保存"));
         }
         let target = unique(dir, &name, |p| {
@@ -535,6 +565,9 @@ struct FileId {
     created: Option<i128>,
     #[cfg(unix)]
     inode: (u64, u64),
+    #[cfg(windows)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    index: Option<(u32, u64)>,
 }
 impl FileId {
     fn of(m: &fs::Metadata) -> Self {
@@ -544,6 +577,68 @@ impl FileId {
             created: m.created().ok().map(timestamp),
             #[cfg(unix)]
             inode: (m.dev(), m.ino()),
+            #[cfg(windows)]
+            index: None,
+        }
+    }
+    // A receiver changes its own staged files and directories. Some Windows
+    // filesystems report the write time as creation time. Prefer a persistent
+    // volume/file index, keeping timestamp matching for older checkpoints.
+    fn opened(f: &fs::File) -> io::Result<(fs::Metadata, Self)> {
+        let meta = f.metadata()?;
+        let id = Self::of(&meta);
+        #[cfg(windows)]
+        let id = {
+            use std::os::windows::{fs::MetadataExt, io::AsRawHandle};
+            use windows_sys::Win32::Storage::FileSystem::{
+                GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+                FILE_ATTRIBUTE_REPARSE_POINT,
+            };
+            if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                return Err(err("接收路径包含重解析点"));
+            }
+            let mut info = BY_HANDLE_FILE_INFORMATION::default();
+            // f borrows a live handle and info is writable until the call returns.
+            let ok = unsafe { GetFileInformationByHandle(f.as_raw_handle(), &mut info) };
+            let number = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+            Self {
+                index: (ok != 0 && number != 0).then_some((info.dwVolumeSerialNumber, number)),
+                ..id
+            }
+        };
+        Ok((meta, id))
+    }
+    fn at(path: &Path) -> io::Result<(fs::Metadata, Self)> {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::{
+                FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+            };
+            let f = fs::OpenOptions::new()
+                .access_mode(0)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(path)?;
+            Self::opened(&f)
+        }
+        #[cfg(not(windows))]
+        {
+            let meta = path.symlink_metadata()?;
+            let id = Self::of(&meta);
+            Ok((meta, id))
+        }
+    }
+    fn matches(&self, current: &Self) -> bool {
+        #[cfg(windows)]
+        {
+            if self.index.is_some() {
+                return self.index == current.index;
+            }
+            self.created.is_some() && self.created == current.created
+        }
+        #[cfg(not(windows))]
+        {
+            self == current
         }
     }
 }
@@ -600,7 +695,13 @@ impl Plan {
         match body {
             Payload::Text(t) => Ok(Self::Text(t.into_bytes())),
             Payload::Image(v) => Ok(Self::Image(v)),
-            Payload::Bitmap(v, convert) => Ok(Self::Image(convert(&v)?)),
+            Payload::Bitmap(v, convert) => {
+                let png = convert(&v)?;
+                if png.is_empty() || png.len() > MAX_IMAGE {
+                    return Err(err("图片转换失败或超过 128 MiB"));
+                }
+                Ok(Self::Image(png))
+            }
             Payload::Paths(paths) => {
                 let mut list = vec![];
                 let mut n = 0;
@@ -624,7 +725,7 @@ impl Plan {
             return Err(err("文件夹层级或数量超限"));
         }
         let name = basename(&path)?;
-        valid(&name)?;
+        valid(&name, MAX_NAME)?;
         let meta = path.symlink_metadata()?;
         #[cfg(windows)]
         {
@@ -680,7 +781,23 @@ impl Plan {
 pub struct Receipt {
     pub first: String,
     pub items: usize,
+    // Old checkpoints counted all descendants. Don't guess their root count.
+    #[serde(default)]
+    roots: Option<usize>,
     pub text: Option<String>,
+}
+impl Receipt {
+    pub fn single_item(&self) -> Option<String> {
+        (self.roots == Some(1) && valid_received_name(&self.first)).then(|| self.first.clone())
+    }
+
+    pub fn message(&self, name: &str) -> String {
+        match self.roots {
+            Some(1) => format!("已收到 · {}", self.first),
+            Some(n) => format!("已收到 {n} 个项目 · {name}"),
+            None => format!("已收到来自 {name} 的文件"),
+        }
+    }
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Partial {
@@ -696,14 +813,14 @@ struct Partial {
 }
 impl Partial {
     fn path(&self, dir: &Path) -> io::Result<PathBuf> {
-        valid(&self.staging)?;
+        valid(&self.staging, MAX_NAME)?;
         if !self.staging.starts_with(".luma-") || !self.staging.ends_with(".part") {
             return Err(err("无效临时文件"));
         }
         Ok(dir.join(&self.staging))
     }
-    fn owns(&self, m: &fs::Metadata) -> bool {
-        m.is_file() && self.identity == FileId::of(m)
+    fn owns(&self, m: &fs::Metadata, id: &FileId) -> bool {
+        m.is_file() && self.identity.matches(id)
     }
 }
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -721,6 +838,14 @@ impl Checkpoint {
             .map_or(-1, |p| ((p.pos as u128 * 100) / p.size as u128) as i32)
     }
     fn record(&mut self, path: &Path) {
+        if self.receipt.items == 0 {
+            self.receipt.roots = Some(0);
+        }
+        if self.stack.is_empty() {
+            if let Some(roots) = &mut self.receipt.roots {
+                *roots += 1;
+            }
+        }
         self.receipt.items += 1;
         if self.receipt.first.is_empty() {
             self.receipt.first = path.file_name().unwrap().to_string_lossy().into_owned()
@@ -729,10 +854,10 @@ impl Checkpoint {
     fn directory(&self, root: &Path) -> io::Result<PathBuf> {
         let mut p = root.to_owned();
         for (name, id) in &self.stack {
-            valid(name)?;
+            valid(name, MAX_SAVED_NAME)?;
             p.push(name);
-            let meta = p.symlink_metadata()?;
-            if !meta.is_dir() || *id != FileId::of(&meta) {
+            let (meta, current) = FileId::at(&p)?;
+            if !meta.is_dir() || !id.matches(&current) {
                 return Err(err("接收目录已变动"));
             }
         }
@@ -741,10 +866,37 @@ impl Checkpoint {
     pub fn discard(&self, root: &Path) {
         if let Some(part) = &self.part {
             if let Ok(path) = self.directory(root).and_then(|d| part.path(&d)) {
-                if path.symlink_metadata().is_ok_and(|m| part.owns(&m)) {
+                if FileId::at(&path).is_ok_and(|(m, id)| part.owns(&m, &id)) {
                     let _ = fs::remove_file(path);
                 }
             }
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn windows_checkpoint_matches_stable_file_ids_and_legacy_timestamps() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("temp");
+    let mut f = fs::File::create_new(&path).unwrap();
+    let (_, original) = FileId::opened(&f).unwrap();
+    f.write_all(b"data").unwrap();
+    drop(f);
+    let (_, current) = FileId::at(&path).unwrap();
+    assert!(original.matches(&current));
+    let old = serde_json::json!({"created": current.created});
+    let legacy: FileId = serde_json::from_value(old).unwrap();
+    assert!(legacy.matches(&current));
+    // A saved index cannot silently degrade to a timestamp comparison.
+    if original.index.is_some() {
+        assert!(!original.matches(&legacy));
+        let renamed = dir.path().join("renamed");
+        fs::rename(&path, &renamed).unwrap();
+        assert!(original.matches(&FileId::at(&renamed).unwrap().1));
+        fs::write(&path, b"other").unwrap();
+        let (_, mut other) = FileId::at(&path).unwrap();
+        other.created = original.created;
+        assert!(!original.matches(&other));
     }
 }

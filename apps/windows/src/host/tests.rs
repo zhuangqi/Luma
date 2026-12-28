@@ -53,7 +53,7 @@ unsafe fn check_fields(hwnd: HWND, dc: HDC, colors: WindowColors, page: u32, dpi
         let track = GetPixel(dc, x, (bounds.top + bounds.bottom) / 2);
         assert_eq!(
             track,
-            bgr(if checked { colors.ink } else { colors.rule }),
+            bgr(if checked { colors.accent } else { colors.rule }),
             "toggle {id}"
         );
     }
@@ -118,6 +118,7 @@ unsafe fn write_preview(surface: &Surface, name: &str) {
 #[test]
 fn settings_and_drop_share_system_surfaces() {
     unsafe {
+        let _graphics = crate::graphics::GdiPlus::start().unwrap();
         let winrt = RoInitialize(RO_INIT_SINGLETHREADED).is_ok();
         InitCommonControlsEx(&INITCOMMONCONTROLSEX {
             dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
@@ -130,16 +131,48 @@ fn settings_and_drop_share_system_surfaces() {
         };
         let app = init(GetModuleHandleW(null()), lib).unwrap();
         let h = app.hwnd();
+        let panel_hwnd = app.drop_panel.hwnd;
         let system = app.theme.colors;
         let menu = app.build_menu();
         assert_eq!(GetMenuItemID(menu, 0), START);
         assert_eq!(GetMenuItemID(menu, 2), FOLDER);
         DestroyMenu(menu);
         APP.with(|slot| *slot.borrow_mut() = Some(app));
+        // Simulate a nested notification while a modal dialog holds the app.
+        APP.with(|slot| {
+            let _borrow = slot.borrow_mut();
+            SendMessageW(h, quick_drop::UPDATE, 0, 0);
+            assert!(DROP_DIRTY.get());
+        });
+        SendMessageW(h, WM_NULL, 0, 0);
+        assert!(!DROP_DIRTY.get());
         SendDlgItemMessageW(h, TRANSFER_ON as i32, BM_SETCHECK, 1, 0);
-        for (dpi, suffix) in [(96, ""), (144, "-150"), (192, "-200")] {
+        for (dpi, suffix) in [
+            (96, ""),
+            (120, "-125"),
+            (144, "-150"),
+            (168, "-175"),
+            (192, "-200"),
+        ] {
             let px = |x| (x * dpi + 48) / 96;
             let mut bounds = RECT::default();
+            // Exercise the same transition as a per-monitor DPI change. The
+            // suggested position is valid, but the panel owns its size.
+            let suggested = RECT {
+                left: 20,
+                top: 30,
+                right: 420,
+                bottom: 330,
+            };
+            SendMessageW(
+                panel_hwnd,
+                WM_DPICHANGED,
+                dpi as usize * 0x10001,
+                (&raw const suggested) as isize,
+            );
+            assert_ne!(GetClientRect(panel_hwnd, &mut bounds), 0);
+            assert_eq!((bounds.right, bounds.bottom), (px(368), px(310)));
+            assert_eq!(IsWindowVisible(panel_hwnd), 0);
             GetClientRect(h, &mut bounds);
             let mut frame = RECT::default();
             GetWindowRect(h, &mut frame);
@@ -172,7 +205,15 @@ fn settings_and_drop_share_system_surfaces() {
                         let app = guard.as_mut().unwrap();
                         app.theme.colors = colors;
                         app.settings.paint(form.dc, colors);
-                        app.drop_panel.render_fixture(colors, dpi)
+                        let panel = &mut app.drop_panel;
+                        let image = panel.render_fixture(colors);
+                        assert_eq!(panel.pair_choice(px(100), px(211)), Some(false));
+                        assert_eq!(panel.pair_choice(px(220), px(211)), Some(true));
+                        assert_eq!(panel.pair_choice(px(220), px(233)), None);
+                        for x in px(176)..px(192) {
+                            assert_eq!(panel.pair_choice(x, px(211)), None);
+                        }
+                        image
                     });
                     render_children(h, form.dc);
                     for (image, outer, inner) in
@@ -195,6 +236,20 @@ fn settings_and_drop_share_system_surfaces() {
                     write_preview(&form, &format!("{section}-{name}{suffix}"));
                     if page == TAB_GENERAL {
                         write_preview(&drop_image, &format!("drop-{name}{suffix}"));
+                        for x in px(136)..px(198) {
+                            assert_eq!(
+                                GetPixel(drop_image.dc, x, px(130)),
+                                bgr(0x234841),
+                                "gap in foreground at x={x}, dpi={dpi}"
+                            );
+                        }
+                        for y in px(80)..px(105) {
+                            assert_ne!(
+                                GetPixel(drop_image.dc, px(140), y),
+                                bgr(0x292927),
+                                "gap in sky at y={y}, dpi={dpi}"
+                            );
+                        }
                     }
                 }
             }

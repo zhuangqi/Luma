@@ -11,6 +11,7 @@ pub struct WindowColors {
     pub rule: u32,
     pub control: u32,
     pub disabled: u32,
+    pub accent: u32,
     pub ready: u32,
     pub waiting: u32,
     pub error: u32,
@@ -44,6 +45,7 @@ impl WindowColors {
                 rule: ink,
                 control: background,
                 disabled: ink,
+                accent: ink,
                 ready: ink,
                 waiting: ink,
                 error: ink,
@@ -57,9 +59,10 @@ impl WindowColors {
             panel: layer(35),
             ink,
             note: layer(680),
-            rule: layer(145),
+            rule: layer(110),
             control: layer(85),
             disabled: layer(490),
+            accent: if dark { 0x65c5ff } else { 0x0067c0 },
             ready: if dark { 0x58cf94 } else { 0x138459 },
             waiting: if dark { 0xffb454 } else { 0xb45d00 },
             error: if dark { 0xff9991 } else { 0xa52e22 },
@@ -79,6 +82,23 @@ impl WindowColors {
 
     pub fn dark_frame(&self) -> bool {
         !self.high_contrast && brightness(self.background) < brightness(self.ink)
+    }
+
+    pub fn accent_fill(&self, hot: bool, pressed: bool) -> u32 {
+        if self.high_contrast {
+            return self.ink;
+        }
+        blend(
+            self.accent,
+            self.ink,
+            if pressed {
+                220
+            } else if hot {
+                110
+            } else {
+                0
+            },
+        )
     }
 
     pub fn button(&self, hot: bool, pressed: bool) -> u32 {
@@ -108,6 +128,7 @@ mod tests {
         );
         for t in [light, dark, tinted] {
             assert_ne!(t.ink, t.background);
+            assert_ne!(t.accent_fill(false, false), t.accent_fill(true, false));
             assert_ne!(t.note, t.panel);
             assert_ne!(t.rule, t.panel);
             assert_ne!(t.disabled, t.control);

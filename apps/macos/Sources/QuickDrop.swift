@@ -1,5 +1,29 @@
 import AppKit
+import ImageIO
 import SwiftUI
+
+// Called on the Rust preparation worker. ImageIO reads the borrowed input
+// synchronously and the sink takes its own copy before this function returns.
+func encodeDropBitmap(
+  _ bytes: UnsafePointer<UInt8>?, _ count: Int, _ context: UnsafeMutableRawPointer?,
+  _ sink: LumaPngSink?
+) {
+  autoreleasepool {
+    guard let bytes, let sink,
+      let data = CFDataCreateWithBytesNoCopy(nil, bytes, count, kCFAllocatorNull),
+      let source = CGImageSourceCreateWithData(data, nil),
+      let info = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+      let w = info[kCGImagePropertyPixelWidth] as? Int,
+      let h = info[kCGImagePropertyPixelHeight] as? Int,
+      w > 0, h > 0, w <= 40_000_000 / h,
+      let image = CGImageSourceCreateImageAtIndex(source, 0, nil),
+      let png = try? pngData(for: image)
+    else { return }
+    png.withUnsafeBytes { buffer in
+      sink(context, buffer.bindMemory(to: UInt8.self).baseAddress, buffer.count)
+    }
+  }
+}
 
 struct DropState: Decodable {
   struct Peer: Decodable, Identifiable {
@@ -8,10 +32,24 @@ struct DropState: Decodable {
   }
   var peers: [Peer] = []
   var target = "", status = "", prompt = "", local = "", detail = ""
-  var token = 0, pending = 0, progress = -1, texts = 0
-  var waiting = false
+  var token = 0, cancelToken = 0, pending = 0, progress = -1, texts = 0
+  var notice = "", feedback = ""
+  var arrivals: [Arrival] = []
+  var waiting = false, autoHide = false
   var selected: Peer? { peers.first { $0.id == target && $0.trusted } }
   var ready: Bool { selected?.online == true }
+  var canSend: Bool { token == 0 && ready }
+
+  static func poll(
+    _ handle: OpaquePointer, copyText: @convention(c) (UnsafePointer<CChar>?) -> UInt8
+  ) throws -> Self {
+    guard let json = luma_drop_poll_view(handle, copyText) else {
+      throw Failure("无法读取快传状态")
+    }
+    defer { luma_string_free(json) }
+    let data = Data(bytesNoCopy: json, count: strlen(json), deallocator: .none)
+    return try JSONDecoder().decode(Self.self, from: data)
+  }
 }
 
 private final class DropWindow: NSPanel {
@@ -34,16 +72,16 @@ private final class DropWindow: NSPanel {
 private final class DropHost: NSHostingView<DropFace> {
   weak var owner: QuickDrop?
   override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
-    guard owner?.state.ready == true else { return [] }
+    guard owner?.state.canSend == true else { return [] }
     owner?.hover = true
     return .copy
   }
   override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
-    owner?.state.ready == true ? .copy : []
+    owner?.state.canSend == true ? .copy : []
   }
   override func draggingExited(_ sender: NSDraggingInfo?) { owner?.hover = false }
   override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool {
-    owner?.state.ready == true
+    owner?.state.canSend == true
   }
   override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
     owner?.hover = false
@@ -65,6 +103,7 @@ final class QuickDrop: NSObject, ObservableObject, NSWindowDelegate {
   var latest: () -> URL? = { nil }
   var available: () -> Bool = { true }
   private let toast = Toast()
+  weak var notifications: TransferNotifications?
   private var handle: OpaquePointer?
   private var window: NSPanel?
   private var monitor: Any?
@@ -202,6 +241,7 @@ final class QuickDrop: NSObject, ObservableObject, NSWindowDelegate {
   }
   func show(at frame: NSRect? = nil) {
     guard handle != nil, available() else { return }
+    if frame == nil { notifications?.requestIfNeeded() }
     refresh()
     dismiss?.cancel()
     edgeTimer?.invalidate()
@@ -248,20 +288,38 @@ final class QuickDrop: NSObject, ObservableObject, NSWindowDelegate {
   }
   func report(_ s: String) { toast.show(String(s.prefix(56)), screen: window?.screen) }
   private func refresh() {
-    guard let handle,
-      let next = try? JSONDecoder().decode(
-        DropState.self, from: Data(take(luma_drop_view(handle)).utf8))
-    else { return }
+    guard let handle else { return }
+    let next: DropState
+    do {
+      next = try DropState.poll(handle) { text in
+        guard let text else { return 0 }
+        return QuickDrop.writeText(String(cString: text)) ? 1 : 0
+      }
+    } catch {
+      report("无法读取快传状态")
+      return
+    }
     let wasReady = state.ready
     state = next
+    if !next.canSend { hover = false }
     if wasReady != next.ready {
       if !next.ready && fromEdge { hide() }
       updateMonitor()
     }
-    let msg = take(luma_drop_notice(handle))
-    if !msg.isEmpty {
-      report(msg)
-      if msg.hasPrefix("已送达") && state.pending == 0 { scheduleHide(after: 0.8) }
+    if !next.feedback.isEmpty { report(next.feedback) }
+    if !next.arrivals.isEmpty {
+      if let notifications {
+        notifications.post(next.arrivals)
+      } else if let last = next.arrivals.last {
+        showArrival(last)
+      }
+    }
+    if next.autoHide {
+      scheduleHide(after: 0.8)
+    } else if next.pending > 0 || next.token != 0 || next.waiting || next.progress >= 0
+      || !next.notice.isEmpty
+    {
+      dismiss?.cancel()
     }
   }
   @discardableResult func action(_ verb: String, _ value: String = "", _ token: Int = 0) -> Bool {
@@ -273,34 +331,67 @@ final class QuickDrop: NSObject, ObservableObject, NSWindowDelegate {
     }
     return true
   }
+  static func writeText(_ text: String, to board: NSPasteboard = .general) -> Bool {
+    board.clearContents()
+    return board.setString(text, forType: .string)
+  }
   func copyText() {
     guard let handle else { return }
     let text = take(luma_drop_text(handle))
     if text.isEmpty { return }
-    NSPasteboard.general.clearContents()
-    if NSPasteboard.general.setString(text, forType: .string) {
+    if Self.writeText(text) {
       action("copied")
     } else {
       report("剪贴板暂不可用")
     }
   }
+  func showArrival(_ event: Arrival) {
+    toast.show(String(event.message.prefix(56)), screen: window?.screen) { [weak self] in
+      self?.activate(event.kind, item: event.item)
+    }
+  }
+
+  func activate(_ kind: Arrival.Kind, item: String?) {
+    switch kind {
+    case .files:
+      if let item, let url = Arrival.existingItem(item, in: Self.downloads) {
+        NSWorkspace.shared.activateFileViewerSelecting([url])
+      } else {
+        openInbox()
+      }
+    case .text:
+      guard handle != nil else { report("快传已关闭"); return }
+      show()
+    }
+  }
+
   func openInbox() {
     do {
       try FileManager.default.createDirectory(at: Self.downloads, withIntermediateDirectories: true)
-      NSWorkspace.shared.open(Self.downloads)
+      let values = try Self.downloads.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+      guard values.isDirectory == true, values.isSymbolicLink == false,
+        NSWorkspace.shared.open(Self.downloads)
+      else { report("无法打开快传接收文件夹"); return }
     } catch { report(error.localizedDescription) }
   }
   func choose() {
-    guard let window else { return }
+    guard let window, state.canSend else { return }
+    let target = state.target
     let p = NSOpenPanel()
     p.allowsMultipleSelection = true
     p.canChooseDirectories = true
     p.prompt = "发送"
     p.beginSheetModal(for: window) { [weak self] result in
-      if result == .OK { _ = self?.send(p.urls) }
+      guard let self, result == .OK else { return }
+      guard self.state.target == target else {
+        self.report("接收设备已切换，请重新选择文件")
+        return
+      }
+      _ = self.send(p.urls)
     }
   }
   @discardableResult func send(_ urls: [URL]) -> Bool {
+    guard state.canSend else { return false }
     guard let data = try? JSONEncoder().encode(urls.map(\.path)) else { return false }
     return action("paths", String(decoding: data, as: UTF8.self))
   }
@@ -326,22 +417,15 @@ final class QuickDrop: NSObject, ObservableObject, NSWindowDelegate {
       }
     }
     if let tiff = board.data(forType: .tiff) {
-      let to = state.target
-      DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-        let png = NSBitmapImageRep(data: tiff)?.representation(using: .png, properties: [:])
-        DispatchQueue.main.async { [weak self] in
-          guard let self, self.state.target == to, let h = self.handle, let png else {
-            self?.report("图片转换失败或接收设备已变更")
-            return
-          }
-          png.withUnsafeBytes { raw in
-            if let e = luma_drop_image(h, raw.bindMemory(to: UInt8.self).baseAddress, raw.count) {
-              self.report(self.take(e))
-            }
-          }
+      return tiff.withUnsafeBytes { raw in
+        if let e = luma_drop_bitmap(
+          handle, raw.bindMemory(to: UInt8.self).baseAddress, raw.count, encodeDropBitmap)
+        {
+          report(take(e))
+          return false
         }
+        return true
       }
-      return true
     }
     if let text = board.string(forType: .string), !text.contains("\0") {
       if board.name == .general, screenshotChange == board.changeCount,

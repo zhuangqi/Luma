@@ -64,11 +64,17 @@ Windows 10 和 11 上，设置窗口和快传面板共用一份 [WindowColors](.
 | 区域 | 颜色来源与行为 |
 | --- | --- |
 | 设置窗口、快传面板外层 | 取 `UISettings.GetColorValue(Background)`。设置标题栏由系统绘制，支持时通过 `DWMWA_USE_IMMERSIVE_DARK_MODE` 同步深浅外观。 |
-| 设置分组、快传中央拖放区 | 在系统背景上混入 3.5% 的 `Foreground`。普通模式下，分隔线、输入框和按钮也由这对系统色派生。 |
+| 设置分组、快传中央拖放区 | 在系统背景上混入 3.5% 的 `Foreground`。分隔线与输入框也由这对系统色派生。选中的标签、已开启的开关、保存按钮和传输进度优先使用系统强调色。 |
 | 文字与操作控件 | 正文使用系统前景色。快捷键、复选框、时间单位和保存按钮应保持可读，保留原生键盘操作和焦点提示。 |
 | 对比度主题 | 优先使用系统 `COLOR_WINDOW` 和 `COLOR_WINDOWTEXT` 原色。取消分组混色，用轮廓区分层级，原生控件由系统绘制。 |
 
 [系统颜色适配](../apps/windows/src/theme/system.rs)按微软的 [Win32 主题指南](https://learn.microsoft.com/en-us/windows/apps/desktop/modernize/ui/apply-windows-themes)读取配色。`ColorValuesChanged` 或系统主题、颜色和设置变更通知会触发主线程刷新。绘制时只使用缓存，颜色变化才重绘两个窗口。若无法读取 WinRT 系统色，使用 Win32 窗口与文字色，并在能读取 `AppsUseLightTheme` 时匹配应用模式。
+
+[绘制模块](../apps/windows/src/canvas.rs)用 Direct2D 绘制插画、按钮和圆角，用 DirectWrite 测量和排版。首次使用绘制设备时先在屏幕外检查文字和圆角。文字缺失或边缘未平滑时使用 [GDI 兼容绘制](../apps/windows/src/canvas/fallback.rs)。绘制过程中设备丢失时用 GDI 重画整帧，下一帧重新检测。
+
+窗口和输入框保留原生行为。快传面板支持 Tab / Shift+Tab 切换操作、回车或空格执行。绘制和点击共用布局边界，跨屏时根据新 DPI 加载图标。按下到松开期间如果配对请求、收件设备或取消目标发生变化，原点击失效。详见[快传通知与 Windows 绘制](transfer-ui-proposal.md)。
+
+### 兼容绘制预览
 
 | 浅色外观 | 深色外观 |
 | --- | --- |
@@ -78,11 +84,11 @@ Windows 10 和 11 上，设置窗口和快传面板共用一份 [WindowColors](.
 
 另见截图设置的[浅色预览](images/windows-capture-light.png)和[深色预览](images/windows-capture-dark.png)。
 
-以上为 Win32 客户区在 Wine 虚拟显示器上的离屏绘制结果，使用 200% 缩放和替代中文字体。实际字体和标题栏以 Windows 桌面为准。
+以上预览来自 Wine 虚拟显示器上的 Win32 客户区测试，使用 GDI 兼容绘制、200% 缩放和文泉驿正黑替代字体。Direct2D 效果、实际字体和系统标题栏需在 Windows 桌面上核对。
 
 ### 验收
 
-在 Windows 上运行 `cargo test --locked -p luma-windows`。[窗口绘制测试](../apps/windows/src/host/tests.rs)在 100%、150% 和 200% 缩放下取样窗口底色、分组底色并检查控件文字。设置环境变量 `LUMA_TEST_IMAGES` 为已有目录的绝对路径即可导出预览。
+在 Windows 上运行 `cargo test --locked -p luma-windows`。[窗口绘制测试](../apps/windows/src/host/tests.rs)在 100%、125%、150%、175% 和 200% 缩放下检查窗口和分组底色、控件文字、快传插画的连续性以及配对按钮的点击边界。设置环境变量 `LUMA_TEST_IMAGES` 为已有目录的绝对路径即可导出预览。
 
 1. 同时打开设置和快传，在 Windows「个性化 → 颜色」切换应用的浅色与深色模式。两处背景应同步更新，快捷键和清理时间应清晰可读。检查支持深色标题栏的系统是否同步切换。
 2. 将 Luma 收回托盘，切换应用外观后重新打开两个窗口。检查窗口配色和未保存的输入，确认无需重启。

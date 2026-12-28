@@ -60,6 +60,14 @@ impl Editor {
         GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut y);
         let scale = dpi.max(96) as f64 / 96.;
         let shot = Surface::freeze(screen)?;
+        Self::from_surface(screen, shot, scale, colors)
+    }
+    unsafe fn from_surface(
+        screen: RECT,
+        shot: Surface,
+        scale: f64,
+        colors: Colors,
+    ) -> Option<Self> {
         let buf = Surface::new(shot.w, shot.h)?;
         // Darken once per capture. Reuse this surface for every frame of the gesture.
         let shaded = Surface::new(shot.w, shot.h)?;
@@ -194,7 +202,8 @@ impl Editor {
             let id = SaveDC(dc);
             IntersectClipRect(dc, x, y, r, b);
             BitBlt(dc, x0, y0, dw, dh, self.shot.dc, x0, y0, SRCCOPY);
-            draw_ink(dc, &s.strokes, 0., 0.);
+            let offset = s.preview_offset();
+            draw_ink(dc, &s.strokes, -offset.x as f32, -offset.y as f32);
             RestoreDC(dc, id);
             let line = self.px(1).max(1);
             let outline = |extra: i32, color: u32| {
@@ -408,5 +417,61 @@ impl Editor {
         }
         InvalidateRect(hwnd, null(), 0);
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn moved_preview_matches_cropped_ink_without_a_screen_capture() {
+        unsafe {
+            let _graphics = GdiPlus::start().unwrap();
+            let screen = rect(0, 0, 320, 200);
+            let shot = Surface::new(320, 200).unwrap();
+            let preview = Surface::new(320, 200).unwrap();
+            fill(shot.dc, screen, 0xffffff);
+            let mut editor = Editor::from_surface(screen, shot, 1.25, Colors::default()).unwrap();
+            editor.hide = true;
+            let s = &mut editor.model;
+            let p = Point::new;
+            s.down(p(20., 10.));
+            s.up(p(170., 130.));
+            s.width = 6.;
+            s.rgb = 0x19ae70;
+            s.down(p(55., 52.));
+            s.up(p(120., 104.));
+            s.mode = Mode::Pen;
+            s.rgb = 0xee2244;
+            s.down(p(82., 82.));
+            s.drag(p(100., 82.));
+            s.up(p(118., 82.));
+            s.mode = Mode::Select;
+            s.down(p(90., 70.));
+            s.drag(p(150., 110.));
+            editor.paint(preview.dc, screen);
+            assert_eq!(GetPixel(preview.dc, 100, 82), bgr(0xffffff));
+            assert_eq!(GetPixel(preview.dc, 160, 122), bgr(0xee2244));
+            assert_eq!(GetPixel(preview.dc, 115, 108), bgr(0x19ae70));
+            // Mouse-up can be later than the last delivered move.
+            editor.model.up(p(154., 114.));
+            editor.paint(preview.dc, screen);
+            let s = &editor.model;
+            let (pixels, w, h) = editor.shot.export(s.area, &s.strokes).unwrap();
+            assert_eq!((w, h), (150, 120));
+            for (x, y, rgb) in [(80, 72, 0xee2244), (35, 58, 0x19ae70), (20, 30, 0xffffff)] {
+                let i = ((y * w + x) * 3) as usize;
+                assert_eq!(&pixels[i..i + 3], &u32::to_be_bytes(rgb)[1..]);
+                assert_eq!(
+                    GetPixel(
+                        preview.dc,
+                        s.area.x as i32 + x as i32,
+                        s.area.y as i32 + y as i32
+                    ),
+                    bgr(rgb)
+                );
+            }
+        }
     }
 }

@@ -157,8 +157,8 @@ impl Settings {
             WS_VISIBLE | WS_TABSTOP | WS_CHILD | style,
             self.px(r[0]),
             self.px(r[1]),
-            self.px(r[2]),
-            self.px(r[3]),
+            self.px(r[0] + r[2]) - self.px(r[0]),
+            self.px(r[1] + r[3]) - self.px(r[1]),
             self.hwnd,
             id as usize as HMENU,
             GetModuleHandleW(null()),
@@ -190,8 +190,8 @@ impl Settings {
             bindings,
             show_on_launch: conflict.is_some() || !loaded,
             dpi,
-            font: Font::new((14 * dpi / 96) as i32, 500),
-            note: Font::new((12 * dpi / 96) as i32, 400),
+            font: Font::new(((14 * dpi + 48) / 96) as i32, 500),
+            note: Font::new(((12 * dpi + 48) / 96) as i32, 400),
             children: vec![],
         };
         for (i, title) in ["通用", "截图", "快传"].into_iter().enumerate() {
@@ -201,7 +201,7 @@ impl Settings {
                 TAB_GENERAL + i as u32,
                 "BUTTON",
                 title,
-                [135 + i as i32 * 80, 15, 80, 30],
+                [129 + i as i32 * 86, 14, 80, 32],
                 style,
             );
         }
@@ -352,7 +352,14 @@ impl Settings {
                 SendMessageW(*h, BM_SETCHECK, usize::from(id == page), 0);
             } else if id == APPLY {
                 r[1] = footer;
-                MoveWindow(*h, p(r[0]), p(footer), p(r[2]), p(r[3]), 0);
+                MoveWindow(
+                    *h,
+                    p(r[0]),
+                    p(footer),
+                    p(r[0] + r[2]) - p(r[0]),
+                    p(footer + r[3]) - p(footer),
+                    0,
+                );
             } else {
                 let visible = match id {
                     CAPTURE_ON | TRANSFER_ON | LOGIN => page == TAB_GENERAL,
@@ -453,8 +460,8 @@ impl Settings {
                 *h,
                 self.px(r[0]),
                 self.px(r[1]),
-                self.px(r[2]),
-                self.px(r[3]),
+                self.px(r[0] + r[2]) - self.px(r[0]),
+                self.px(r[1] + r[3]) - self.px(r[1]),
                 1,
             );
         }
@@ -599,7 +606,7 @@ impl Settings {
     }
     pub unsafe fn paint(&self, dc: HDC, colors: WindowColors) {
         let p = |i| self.px(i);
-        let r = |x, y, w, h| rect(p(x), p(y), p(w), p(h));
+        let r = |x, y, w, h| rect(p(x), p(y), p(x + w) - p(x), p(y + h) - p(y));
         let WindowColors {
             ink,
             note: secondary,
@@ -608,110 +615,106 @@ impl Settings {
         } = colors;
         let mut client = RECT::default();
         GetClientRect(self.hwnd, &mut client);
-        fill(dc, client, colors.background);
-        let groups = match self.page {
-            TAB_GENERAL => [(KEY_ROW, 2), (FOLDER_ROW, 1)],
-            TAB_TRANSFER => [(KEY_ROW, 3), (RETENTION_ROW, 1)],
-            _ => [(KEY_ROW, 2), (FOLDER_ROW, 2)],
-        };
-        for (y, rows) in groups {
-            rounded(dc, r(20, y, 470, rows * ROW), rule, p(14));
-            rounded(dc, r(21, y + 1, 468, rows * ROW - 2), colors.panel, p(13));
-            for i in 1..rows {
-                fill(dc, r(38, y + i * ROW, 434, 1), rule);
-            }
-        }
-        let row = |y, title: &str, note: &str, width| {
-            label(
-                dc,
-                &self.font,
-                title,
-                r(38, y + 11, width, 23),
-                ink,
-                DT_LEFT,
-            );
-            label(
-                dc,
-                &self.note,
-                note,
-                r(38, y + 35, width, 20),
-                secondary,
-                DT_LEFT,
-            );
-        };
-        let hint = match self.page {
-            TAB_GENERAL => {
-                row(KEY_ROW, "截图", "框选屏幕、标注并复制图片路径", 325);
-                row(COLORS_ROW, "局域网快传", "在同一局域网收发文件和文本", 325);
-                row(FOLDER_ROW, "开机启动", "登录后自动在托盘运行 Luma", 325);
-                if self.config.transfer && !self.checked(TRANSFER_ON) {
-                    "快传将暂停收发，重新开启后自动续传"
-                } else {
-                    "保存后，菜单和快捷键会随开关同步更新"
-                }
-            }
-            TAB_TRANSFER => {
-                row(KEY_ROW, "打开快传面板", "拖入文件或按 Ctrl+V 发送", 232);
-                row(
-                    COLORS_ROW,
-                    "剪贴板直发",
-                    "直接发送剪贴板内容给默认设备",
-                    195,
-                );
-                row(
-                    KEY_ROW + 2 * ROW,
-                    "拖文件到屏幕右侧打开快传",
-                    "默认设备在线时，拖到面板上松手即发",
-                    324,
-                );
-                row(RETENTION_ROW, "接收位置", "下载  /  Luma", 304);
-                if !self.checked(TRANSFER_ON) {
-                    "快传已关闭，可在「通用」中开启"
-                } else {
-                    "关闭面板仍可接收。关闭快传后暂停收发。"
-                }
-            }
-            _ => {
-                row(KEY_ROW, "开始截图", "点击右侧，按下新的快捷键", 232);
-                row(COLORS_ROW, "默认颜色", "选区边框不会出现在截图中", 186);
-                row(FOLDER_ROW, "保存位置", "图片  /  Luma", 310);
-                row(
-                    RETENTION_ROW,
-                    "自动清理",
-                    "到期移至回收站，保留已修改的截图",
-                    238,
-                );
-                let mut amount = r(290, RETENTION_ROW + 19, 64, 30);
+        let heading = Font::new(p(14), 600);
+        crate::canvas::paint(dc, client, |canvas| {
+            canvas.fill(client, colors.background);
+            let groups = match self.page {
+                TAB_GENERAL => [(KEY_ROW, 2), (FOLDER_ROW, 1)],
+                TAB_TRANSFER => [(KEY_ROW, 3), (RETENTION_ROW, 1)],
+                _ => [(KEY_ROW, 2), (FOLDER_ROW, 2)],
+            };
+            for (y, rows) in groups {
                 if colors.high_contrast {
-                    rounded(dc, amount, ink, p(7));
-                    InflateRect(&mut amount, -p(1), -p(1));
+                    canvas.rounded(r(20, y, 470, rows * ROW), rule, p(11));
                 }
-                rounded(dc, amount, colors.control, p(6));
-                for (x, color) in [
-                    (229, self.pending_colors.border),
-                    (322, self.pending_colors.ink),
-                ] {
-                    rounded(dc, r(x, COLORS_ROW + 24, 20, 20), colors.note, p(10));
-                    rounded(dc, r(x + 1, COLORS_ROW + 25, 18, 18), color, p(9));
-                }
-                if self.checked(CAPTURE_ON) {
-                    "截图后自动复制文件路径，按 Ctrl+V 粘贴"
-                } else {
-                    "截图已关闭，可在「通用」中开启"
+                canvas.rounded(r(21, y + 1, 468, rows * ROW - 2), colors.panel, p(10));
+                for i in 1..rows {
+                    canvas.fill(rect(p(38), p(y + i * ROW), p(472) - p(38), 1), rule);
                 }
             }
-        };
-        let (hint, color) = self
-            .bindings
-            .conflict(self.config)
-            .map_or((hint, secondary), |a| (a.conflict(), colors.error));
-        label(
-            dc,
-            &self.note,
-            hint,
-            r(22, self.footer(), 340, 34),
-            color,
-            DT_LEFT,
-        );
+            let row = |y, title: &str, note: &str, width| {
+                canvas.label(&heading, title, r(38, y + 11, width, 23), ink, DT_LEFT);
+                canvas.label(
+                    &self.note,
+                    note,
+                    r(38, y + 35, width, 20),
+                    secondary,
+                    DT_LEFT,
+                );
+            };
+            let hint = match self.page {
+                TAB_GENERAL => {
+                    row(KEY_ROW, "截图", "框选屏幕、标注并复制图片路径", 325);
+                    row(COLORS_ROW, "局域网快传", "在同一局域网收发文件和文本", 325);
+                    row(FOLDER_ROW, "开机启动", "登录后自动在托盘运行 Luma", 325);
+                    if self.config.transfer && !self.checked(TRANSFER_ON) {
+                        "快传将暂停收发，重新开启后自动续传"
+                    } else {
+                        "保存后，菜单和快捷键会随开关同步更新"
+                    }
+                }
+                TAB_TRANSFER => {
+                    row(KEY_ROW, "打开快传面板", "拖入文件或按 Ctrl+V 发送", 232);
+                    row(
+                        COLORS_ROW,
+                        "剪贴板直发",
+                        "直接发送剪贴板内容给默认设备",
+                        195,
+                    );
+                    row(
+                        KEY_ROW + 2 * ROW,
+                        "拖文件到屏幕右侧打开快传",
+                        "默认设备在线时，拖到面板上松手即发",
+                        324,
+                    );
+                    row(RETENTION_ROW, "接收位置", "下载  /  Luma", 304);
+                    if !self.checked(TRANSFER_ON) {
+                        "快传已关闭，可在「通用」中开启"
+                    } else {
+                        "关闭面板仍可接收。关闭快传后暂停收发。"
+                    }
+                }
+                _ => {
+                    row(KEY_ROW, "开始截图", "点击右侧，按下新的快捷键", 232);
+                    row(COLORS_ROW, "默认颜色", "选区边框不会出现在截图中", 186);
+                    row(FOLDER_ROW, "保存位置", "图片  /  Luma", 310);
+                    row(
+                        RETENTION_ROW,
+                        "自动清理",
+                        "到期移至回收站，保留已修改的截图",
+                        238,
+                    );
+                    let mut amount = r(290, RETENTION_ROW + 19, 64, 30);
+                    if colors.high_contrast {
+                        canvas.rounded(amount, ink, p(7));
+                        InflateRect(&mut amount, -p(1), -p(1));
+                    }
+                    canvas.rounded(amount, colors.control, p(6));
+                    for (x, color) in [
+                        (229, self.pending_colors.border),
+                        (322, self.pending_colors.ink),
+                    ] {
+                        canvas.rounded(r(x, COLORS_ROW + 24, 20, 20), colors.note, p(10));
+                        canvas.rounded(r(x + 1, COLORS_ROW + 25, 18, 18), color, p(9));
+                    }
+                    if self.checked(CAPTURE_ON) {
+                        "截图后自动复制文件路径，按 Ctrl+V 粘贴"
+                    } else {
+                        "截图已关闭，可在「通用」中开启"
+                    }
+                }
+            };
+            let (hint, color) = self
+                .bindings
+                .conflict(self.config)
+                .map_or((hint, secondary), |a| (a.conflict(), colors.error));
+            canvas.label(
+                &self.note,
+                hint,
+                r(22, self.footer(), 340, 34),
+                color,
+                DT_LEFT,
+            );
+        });
     }
 }

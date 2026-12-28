@@ -12,7 +12,7 @@ const RECORD_LIMIT: u64 = 6 * MAX_TEXT as u64;
 pub struct Restored {
     pub jobs: Vec<Ticket>,
     pub suspended: Vec<(Key, i32)>,
-    pub texts: VecDeque<(Option<Key>, String)>,
+    pub texts: VecDeque<(Key, String)>,
 }
 fn parse_key(name: &str) -> Option<Key> {
     let (pin, token) = name.strip_prefix("in-")?.split_once('-')?;
@@ -164,13 +164,15 @@ impl Vault {
         bytes.truncate(size);
         Ok(bytes)
     }
-    pub fn prepare(
-        &self,
-        pin: &str,
-        body: Payload,
-        epoch: usize,
-        s: &Shared,
-    ) -> io::Result<Ticket> {
+    pub fn prepare(&self, pin: &str, body: Payload, cancelled: &AtomicBool) -> io::Result<Ticket> {
+        let check = || {
+            if cancelled.load(SeqCst) {
+                Err(err("已取消"))
+            } else {
+                Ok(())
+            }
+        };
+        check()?;
         let t = Ticket {
             pin: pin.into(),
             token: random()?,
@@ -181,18 +183,11 @@ impl Vault {
             text: matches!(body, Payload::Text(_)),
             active: false,
         };
-        let plan = Plan::prepare(body, || {
-            if epoch != s.epoch.load(SeqCst) {
-                Err(err("已取消"))
-            } else {
-                Ok(())
-            }
-        })?;
+        let plan = Plan::prepare(body, check)?;
+        check()?;
         let f = self.seal(&t.name(), plan.encode()?, true)?;
         let _lock = self.gate.lock().unwrap();
-        if epoch != s.epoch.load(SeqCst) {
-            return Err(err("已取消"));
-        }
+        check()?;
         f.persist_noclobber(self.dir.join(t.name()))?;
         Ok(t)
     }
@@ -228,6 +223,7 @@ impl Vault {
     pub fn queue(&self, trust: &Trust, inbox: &Path) -> io::Result<Restored> {
         let mut restored = Restored::default();
         let mut texts = vec![];
+        let mut suspended = vec![];
         for e in fs::read_dir(&self.dir)? {
             let f = e?;
             let name = f.file_name();
@@ -260,16 +256,20 @@ impl Vault {
                 }
                 match saved.record {
                     Record::Text(text) => texts.push((saved.time, key, text)),
-                    Record::Open(cp) => restored.suspended.push((key, cp.progress())),
+                    Record::Open(cp) => suspended.push((saved.time, key, cp.progress())),
                     Record::Closed(_) => {}
                 }
             }
         }
         restored.jobs.sort_by_key(|t| t.stamp);
+        // The last paused job is shown first. Directory enumeration order
+        // differs between platforms, so restore the actual checkpoint order.
+        suspended.sort_unstable();
+        restored.suspended = suspended.into_iter().map(|(_, k, p)| (k, p)).collect();
         texts.sort_by_key(|(t, _, _)| *t);
         restored.texts = texts
             .into_iter()
-            .map(|(_, key, text)| (Some(key), text))
+            .map(|(_, key, text)| (key, text))
             .collect();
         Ok(restored)
     }
@@ -281,31 +281,36 @@ impl Vault {
         }
         Ok(())
     }
-    pub fn purge(&self, all: bool, inbox: &Path) -> io::Result<()> {
+    pub fn purge(&self, scope: Scope<'_>, inbox: &Path) -> io::Result<()> {
         let _lock = self.gate.lock().unwrap();
+        let mut result = Ok(());
         for entry in fs::read_dir(&self.dir)? {
-            let f = entry?;
-            let name = f.file_name();
-            let name = name.to_string_lossy();
-            if Ticket::parse(&name).is_some() {
-                if let Err(e) = fs::remove_file(f.path()) {
-                    if e.kind() != io::ErrorKind::NotFound {
-                        return Err(e);
-                    }
+            // Continue clearing other jobs even if one record is unreadable.
+            if let Err(e) = entry.and_then(|f| self.purge_entry(f, scope, inbox)) {
+                result = Err(e);
+            }
+        }
+        result
+    }
+    fn purge_entry(&self, f: fs::DirEntry, scope: Scope<'_>, inbox: &Path) -> io::Result<()> {
+        let name = f.file_name();
+        let name = name.to_string_lossy();
+        if Ticket::parse(&name).is_some_and(|t| scope.outgoing(&t.pin)) {
+            if let Err(e) = fs::remove_file(f.path()) {
+                if e.kind() != io::ErrorKind::NotFound {
+                    return Err(e);
                 }
-            } else if all {
-                if let Some(key) = parse_key(&name) {
-                    match self.get(&key) {
-                        Ok(Some(Record::Open(cp))) => {
-                            self.store(&key, Record::Closed(resume::FAILED))?;
-                            cp.discard(inbox)
-                        }
-                        Ok(Some(Record::Text(_))) => {
-                            self.store(&key, Record::Closed(resume::DONE))?
-                        }
-                        _ => {}
-                    }
+            }
+        } else if matches!(scope, Scope::Outgoing) {
+            return Ok(());
+        } else if let Some(key) = parse_key(&name).filter(|k| scope.incoming(&k.0)) {
+            match self.get(&key)? {
+                Some(Record::Open(cp)) => {
+                    self.store(&key, Record::Closed(resume::FAILED))?;
+                    cp.discard(inbox)
                 }
+                Some(Record::Text(_)) => self.store(&key, Record::Closed(resume::DONE))?,
+                _ => {}
             }
         }
         Ok(())

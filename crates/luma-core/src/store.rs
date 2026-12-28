@@ -138,7 +138,9 @@ impl Sweep {
 pub fn sweep(root: &Path, receipts: &Path, ttl: u64, recycle: impl FnMut(&Path) -> bool) -> Sweep {
     sweep_unless_cancelled(root, receipts, ttl, || false, recycle)
 }
-pub(crate) fn sweep_unless_cancelled(
+/// Recheck the current retention policy both between entries and just before
+/// handing an owned screenshot to the host's trash implementation.
+pub fn sweep_unless_cancelled(
     root: &Path,
     receipts: &Path,
     ttl: u64,

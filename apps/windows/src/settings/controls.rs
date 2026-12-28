@@ -69,7 +69,7 @@ impl Settings {
         let pressed = state & CDIS_SELECTED != 0;
         let disabled = state & CDIS_DISABLED != 0;
         let bounds = rect_client;
-        let mut text_color = if disabled {
+        let text_color = if disabled {
             colors.disabled
         } else {
             colors.ink
@@ -82,64 +82,59 @@ impl Settings {
         } else {
             colors.panel
         };
-        fill(dc, bounds, under);
-        if is_tab(id) {
-            let selected = id == self.page;
-            let bg = if selected {
-                colors.ink
-            } else {
-                colors.button(hot, pressed)
-            };
-            rounded(dc, bounds, bg, p(7));
-            label(
-                dc,
-                &self.font,
-                &title,
-                bounds,
-                if selected {
-                    colors.background
-                } else {
-                    text_color
-                },
-                DT_CENTER,
-            );
-        } else if is_toggle(id) {
-            let checked = SendMessageW(child, BM_GETCHECK, 0, 0) == BST_CHECKED as isize;
-            let x = bounds.right - p(44);
-            let y = (bounds.top + bounds.bottom - p(22)) / 2;
-            let track = match (checked, pressed || hot, disabled) {
-                (_, _, true) => colors.rule,
-                (true, true, false) => colors.note,
-                (true, false, false) => colors.ink,
-                (false, true, false) => colors.disabled,
-                _ => colors.rule,
-            };
-            rounded(dc, rect(x, y, p(42), p(22)), track, p(11));
-            let offset = if checked { p(23) } else { p(3) };
-            rounded(
-                dc,
-                rect(x + offset, y + p(3), p(16), p(16)),
-                if checked || !colors.dark_frame() {
-                    colors.background
-                } else {
-                    colors.ink
-                },
-                p(8),
-            );
-        } else {
-            let bg = if id == APPLY && !disabled {
-                text_color = colors.background;
-                if hot || pressed {
-                    colors.note
-                } else {
-                    colors.ink
+        crate::canvas::paint(dc, bounds, |canvas| {
+            canvas.fill(bounds, under);
+            let mut text_color = text_color;
+            if is_tab(id) {
+                let selected = id == self.page;
+                if selected || hot || pressed {
+                    canvas.rounded(bounds, colors.button(hot, pressed), p(6));
                 }
+                if selected {
+                    canvas.rounded(
+                        rect(
+                            (bounds.right - p(20)) / 2,
+                            bounds.bottom - p(4),
+                            p(20),
+                            p(3),
+                        ),
+                        colors.accent,
+                        p(2),
+                    );
+                }
+                canvas.label(&self.font, &title, bounds, text_color, DT_CENTER);
+            } else if is_toggle(id) {
+                let checked = SendMessageW(child, BM_GETCHECK, 0, 0) == BST_CHECKED as isize;
+                let x = bounds.right - p(44);
+                let y = (bounds.top + bounds.bottom - p(22)) / 2;
+                let track = match (checked, pressed || hot, disabled) {
+                    (_, _, true) => colors.rule,
+                    (true, _, false) => colors.accent_fill(hot, pressed),
+                    (false, true, false) => colors.disabled,
+                    _ => colors.rule,
+                };
+                canvas.rounded(rect(x, y, p(42), p(22)), track, p(11));
+                let offset = if checked { p(23) } else { p(3) };
+                canvas.rounded(
+                    rect(x + offset, y + p(3), p(16), p(16)),
+                    if checked || !colors.dark_frame() {
+                        colors.background
+                    } else {
+                        colors.ink
+                    },
+                    p(8),
+                );
             } else {
-                colors.button(hot, pressed)
-            };
-            rounded(dc, bounds, bg, p(7));
-            label(dc, &self.font, &title, bounds, text_color, DT_CENTER);
-        }
+                let bg = if id == APPLY && !disabled {
+                    text_color = colors.background;
+                    colors.accent_fill(hot, pressed)
+                } else {
+                    colors.button(hot, pressed)
+                };
+                canvas.rounded(bounds, bg, p(6));
+                canvas.label(&self.font, &title, bounds, text_color, DT_CENTER);
+            }
+        });
         if state & CDIS_FOCUS != 0
             && SendMessageW(child, WM_QUERYUISTATE, 0, 0) & UISF_HIDEFOCUS as isize == 0
         {
@@ -267,23 +262,26 @@ impl Settings {
             return;
         }
         let ink = if enabled { colors.ink } else { colors.disabled };
-        fill(dc, bounds, colors.panel);
-        if focus {
-            rounded(dc, bounds, ink, p(7));
-            InflateRect(&mut bounds, -p(1), -p(1));
-        }
-        rounded(dc, bounds, colors.control, p(6));
-        if is_hotkey(id) {
-            let key = SendMessageW(child, HKM_GETHOTKEY, 0, 0) as u32;
-            label(dc, &self.font, &shortcut_label(key), bounds, ink, DT_CENTER);
-        } else {
-            let selected = SendMessageW(child, CB_GETCURSEL, 0, 0) as usize;
-            chevron(dc, bounds.right - p(14), bounds.bottom / 2, p(4), ink);
-            bounds.left += p(10);
-            bounds.right -= p(24);
-            if let Some(name) = UNIT_NAMES.get(selected) {
-                label(dc, &self.font, name, bounds, ink, DT_LEFT);
+        crate::canvas::paint(dc, bounds, |canvas| {
+            let mut bounds = bounds;
+            canvas.fill(bounds, colors.panel);
+            if focus {
+                canvas.rounded(bounds, colors.accent, p(7));
+                InflateRect(&mut bounds, -p(1), -p(1));
             }
-        }
+            canvas.rounded(bounds, colors.control, p(6));
+            if is_hotkey(id) {
+                let key = SendMessageW(child, HKM_GETHOTKEY, 0, 0) as u32;
+                canvas.label(&self.font, &shortcut_label(key), bounds, ink, DT_CENTER);
+            } else {
+                let selected = SendMessageW(child, CB_GETCURSEL, 0, 0) as usize;
+                canvas.chevron(bounds.right - p(14), bounds.bottom / 2, p(4), ink);
+                bounds.left += p(10);
+                bounds.right -= p(24);
+                if let Some(name) = UNIT_NAMES.get(selected) {
+                    canvas.label(&self.font, name, bounds, ink, DT_LEFT);
+                }
+            }
+        });
     }
 }

@@ -3,6 +3,7 @@ import Carbon.HIToolbox
 import ImageIO
 import ScreenCaptureKit
 import ServiceManagement
+import UserNotifications
 
 private func expect(_ condition: @autoclosure () -> Bool, _ text: String) throws {
   if !condition() { throw Failure("FAIL: " + text) }
@@ -36,6 +37,50 @@ private func rgb(_ img: CGImage, x: Int, y: Int) -> UInt32 {
 
 private let out = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
   .appendingPathComponent("build")
+private let dropWake = DispatchSemaphore(value: 0)
+
+private func verifyDropBridge() throws {
+  // A non-directory fails before the engine can load a real identity, access
+  // Keychain, or open a socket. Exercise the production C callback and JSON.
+  guard let hub = luma_drop_new("/dev/null/Luma", "/dev/null/Luma", { dropWake.signal() }) else {
+    throw Failure("create Quick Drop test handle")
+  }
+  defer { luma_drop_free(hub) }
+  try expect(dropWake.wait(timeout: .now() + 5) == .success, "transfer worker wake")
+  let first = try DropState.poll(hub) { _ in fatalError("unexpected clipboard write") }
+  try expect(!first.feedback.isEmpty && first.notice == first.feedback, "read startup error once")
+  try expect(first.arrivals.isEmpty && !first.autoHide && !first.canSend, "idle panel state")
+  try expect(first.progress == -1 && first.pending == 0 && first.texts == 0, "idle transfer counts")
+  let second = try DropState.poll(hub) { _ in 0 }
+  try expect(second.notice.isEmpty && second.feedback.isEmpty, "no duplicate feedback")
+  try expect(first.cancelToken == second.cancelToken && first.status == second.status, "stable snapshot")
+  print("PASS  Quick Drop · Rust worker wake · Swift state decoding · single delivery")
+}
+
+private func verifyArrivals() throws {
+  let input = #"[{"kind":"files","message":"已收到","item":"文件 (1).png"},{"kind":"text","message":"可直接粘贴"},{"kind":"files","message":"已收到 2 个项目","item":null}]"#
+  let batch = try JSONDecoder().decode([Arrival].self, from: Data(input.utf8))
+  let a = batch[0].content, b = batch[1].content, c = batch[2].content
+  try expect(a.userInfo["item"] as? String == "文件 (1).png", "final local filename")
+  try expect(b.userInfo["kind"] as? String == "text" && b.body == "可直接粘贴", "text status")
+  try expect(b.userInfo["item"] as? String == "" && c.userInfo["item"] as? String == "", "no stale path")
+
+  let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+  let fm = FileManager.default
+  try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+  defer { try? fm.removeItem(at: folder) }
+  let file = folder.appendingPathComponent("文件 (1).png")
+  try Data().write(to: file)
+  try fm.createDirectory(at: folder.appendingPathComponent("project"), withIntermediateDirectories: true)
+  try fm.createSymbolicLink(at: folder.appendingPathComponent("link"), withDestinationURL: file)
+  try expect(Arrival.existingItem(file.lastPathComponent, in: folder)?.path == file.path, "reveal file")
+  try expect(Arrival.existingItem("project", in: folder) != nil, "reveal folder")
+  for name in ["", ".", "..", "../tmp", "/tmp", "link", "missing", "C:\\test"] {
+    try expect(Arrival.existingItem(name, in: folder) == nil, "inbox fallback for \(name)")
+  }
+  print("PASS  Notifications · routing · renamed files · directories · unsafe or missing targets")
+}
+
 @MainActor private func verifyQuitDuringSave() throws {
   for var state in [AppActivity.idle, .checkingAccess, .capturing, .restarting] {
     try expect(state.requestTermination() == .terminateNow, "only a save defers quitting")
@@ -52,6 +97,54 @@ private let out = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
       state == .idle && state.requestTermination() == .terminateNow, "quit after completion")
   }
   print("PASS  Quit during save · wait for write · keep open on failure")
+}
+
+@MainActor private func verifyCleanupSchedule() throws {
+  let schedule = CleanupSchedule()
+  var fired = 0
+  schedule.schedule(after: 0) { fired += 1 }
+  try expect(schedule.timer == nil, "never expire does not arm a timer")
+  schedule.schedule(after: 300) { fired += 1 }
+  let original = schedule.timer
+  for _ in 0..<1000 {
+    schedule.schedule(after: 300) { fired += 1 }
+  }
+  try expect(schedule.timer === original, "new screenshots preserve the earliest deadline")
+  schedule.schedule(after: 60) { fired += 1 }
+  try expect(original?.isValid == false && schedule.timer?.isValid == true, "earlier deadline wins")
+  schedule.timer?.fire()
+  try expect(fired == 1 && schedule.timer == nil, "fire once")
+  schedule.schedule(after: 60) { fired += 1 }
+  let pending = schedule.timer
+  schedule.cancel()
+  try expect(pending?.isValid == false && schedule.timer == nil, "policy change disarms timer")
+  print("PASS  Cleanup · earliest deadline · repeated saves · cancellation")
+}
+
+private func convertedBitmap(_ input: Data) -> Data? {
+  var output: Data?
+  withUnsafeMutablePointer(to: &output) { result in
+    input.withUnsafeBytes { bytes in
+      encodeDropBitmap(bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count, result) {
+        context, png, count in
+        guard let context, let png else { return }
+        context.assumingMemoryBound(to: Data?.self).pointee = Data(bytes: png, count: count)
+      }
+    }
+  }
+  return output
+}
+
+@MainActor private func verifyBitmap() async throws {
+  let tiff = NSBitmapImageRep(cgImage: fixture(420, 300)).tiffRepresentation!
+  let result = await Task.detached { convertedBitmap(tiff) }.value
+  guard let result, result.starts(with: [137, 80, 78, 71, 13, 10, 26, 10]),
+    let image = NSBitmapImageRep(data: result)?.cgImage
+  else { throw Failure("TIFF conversion failed") }
+  try expect(image.width == 420 && image.height == 300, "bitmap dimensions")
+  try expect(rgb(image, x: 10, y: 10) == 0x15967a, "bitmap orientation and color")
+  try expect(convertedBitmap(Data("invalid".utf8)) == nil, "reject malformed bitmaps")
+  print("PASS  Background TIFF conversion · orientation · invalid data")
 }
 
 @MainActor private func verifyCore() throws {
@@ -370,6 +463,9 @@ private func streamError(_ code: SCStreamError.Code) -> NSError {
   try expect(Library.copyPath(url, to: board), "copy")
   try expect(board.string(forType: .string) == url.path, "absolute plain text with spaces")
   try expect(board.string(forType: .fileURL) == nil, "no file URL")
+  let received = "你好 👋\nMac ⇄ PC"
+  try expect(QuickDrop.writeText(received, to: board), "copy received text")
+  try expect(board.string(forType: .string) == received, "received text replaces screenshot path")
   let hk = HotKey()
   let test = try Shortcut.parse(103, [.command, .option, .control, .shift])
   try expect(hk.register(test), "register a global shortcut")
@@ -500,7 +596,11 @@ private func streamError(_ code: SCStreamError.Code) -> NSError {
   try expect(view.model.state.count == 2, "redo")
   key(15)
   try expect(view.model.state.mode == DrawMode.rectangle, "R restores rectangle mode")
-  try render(view, "test-overlay")
+  let overlay = try render(view, "test-overlay")
+  // Views are cached in the display profile. Compare with the original
+  // preview and check the exact sRGB values on the exported image below.
+  let yellow = rgb(overlay, x: 190 * factor, y: 175 * factor)
+  try expect(yellow >> 16 > 240 && yellow & 255 < 80, "yellow rectangle in preview")
   key(48)
   try expect(view.toolbar.isHidden, "Tab hides toolbar")
   key(48)
@@ -517,6 +617,18 @@ private func streamError(_ code: SCStreamError.Code) -> NSError {
   try expect(rgb(result, x: 640, y: 280) == 0xffcd31, "yellow rectangle lower edge")
   try expect(rgb(result, x: 310, y: 120) == 0x294a6e, "unfilled inner area")
   try expect(rgb(result, x: 340, y: 160) == 0xff514c, "red curve inside rectangle")
+  key(9)
+  mouse(.leftMouseDown, 280, 250)
+  mouse(.leftMouseDragged, 310, 270)
+  let preview = try render(view, "test-move-preview")
+  try expect(rgb(preview, x: 220 * factor, y: 175 * factor) == yellow, "preview follows drag")
+  try expect(rgb(preview, x: 190 * factor, y: 175 * factor) != yellow, "no stale stroke")
+  mouse(.leftMouseUp, 316, 272)
+  let committed = try render(view, "test-move-committed")
+  try expect(rgb(committed, x: 226 * factor, y: 175 * factor) == yellow, "use final release point")
+  let moved = try view.model.snapshot()!.rendered()
+  try expect(rgb(moved, x: 240, y: 100) == 0xffcd31, "rectangle stays aligned after move")
+  try expect(rgb(moved, x: 340, y: 160) == 0xff514c, "brush stays aligned after move")
   key(45)
   key(0, [.command])
   try expect(view.model.state.mode == DrawMode.rectangle, "full display defaults to rectangles")
@@ -703,7 +815,11 @@ private func streamError(_ code: SCStreamError.Code) -> NSError {
         try verifyUI()
         try await verifySettings()
       } else {
+        try verifyDropBridge()
+        try verifyArrivals()
         try verifyQuitDuringSave()
+        try verifyCleanupSchedule()
+        try await verifyBitmap()
         try verifyCore()
         try await verifyAccess()
       }

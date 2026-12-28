@@ -7,6 +7,23 @@ use windows_sys::Win32::{
     Graphics::{Gdi::*, GdiPlus as gp},
 };
 
+pub struct GdiPlus(usize);
+impl GdiPlus {
+    pub unsafe fn start() -> Option<Self> {
+        let mut token = 0;
+        let input = gp::GdiplusStartupInput {
+            GdiplusVersion: 1,
+            ..Default::default()
+        };
+        (gp::GdiplusStartup(&mut token, &input, null_mut()) == 0).then(|| Self(token))
+    }
+}
+impl Drop for GdiPlus {
+    fn drop(&mut self) {
+        unsafe { gp::GdiplusShutdown(self.0) }
+    }
+}
+
 pub fn rect(left: i32, top: i32, width: i32, height: i32) -> RECT {
     RECT {
         left,
@@ -25,7 +42,7 @@ pub struct Surface {
     pub h: i32,
     bmp: HBITMAP,
     old: HGDIOBJ,
-    bits: *const u8,
+    bits: *mut u8,
 }
 impl Surface {
     pub unsafe fn new(w: i32, h: i32) -> Option<Self> {
@@ -68,6 +85,18 @@ impl Surface {
             old,
             bits: bits.cast(),
         })
+    }
+    /// Populate an unshared, newly allocated top-down DIB before GDI uses it.
+    pub(super) unsafe fn raster(w: i32, h: i32, pixel: impl Fn(f32, f32) -> u32) -> Option<Self> {
+        let bitmap = Self::new(w, h)?;
+        let data =
+            std::slice::from_raw_parts_mut(bitmap.bits.cast::<u32>(), w as usize * h as usize);
+        for (y, row) in data.chunks_exact_mut(w as usize).enumerate() {
+            for (x, value) in row.iter_mut().enumerate() {
+                *value = pixel(x as f32 + 0.5, y as f32 + 0.5);
+            }
+        }
+        Some(bitmap)
     }
     pub unsafe fn freeze(bounds: RECT) -> Option<Self> {
         let s = Self::new(bounds.right - bounds.left, bounds.bottom - bounds.top)?;
@@ -119,7 +148,7 @@ impl Drop for Surface {
     }
 }
 
-pub struct Font(pub HFONT);
+pub struct Font(pub HFONT, pub i32, pub i32);
 impl Font {
     pub unsafe fn measure(&self, dc: HDC, text: &str) -> SIZE {
         let old = SelectObject(dc, self.0);
@@ -130,22 +159,26 @@ impl Font {
         size
     }
     pub unsafe fn new(px: i32, weight: i32) -> Self {
-        Self(CreateFontW(
-            -px,
-            0,
-            0,
-            0,
+        Self(
+            CreateFontW(
+                -px,
+                0,
+                0,
+                0,
+                weight,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET as u32,
+                0,
+                0,
+                CLEARTYPE_QUALITY as u32,
+                0,
+                wide("Microsoft YaHei UI").as_ptr(),
+            ),
+            px,
             weight,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET as u32,
-            0,
-            0,
-            CLEARTYPE_QUALITY as u32,
-            0,
-            wide("Microsoft YaHei UI").as_ptr(),
-        ))
+        )
     }
 }
 impl Drop for Font {
@@ -169,13 +202,50 @@ pub unsafe fn label(dc: HDC, font: &Font, text: &str, mut r: RECT, color: u32, a
     SelectObject(dc, old);
 }
 pub unsafe fn fill(dc: HDC, r: RECT, color: u32) {
-    let b = CreateSolidBrush(bgr(color));
-    FillRect(dc, &r, b);
-    DeleteObject(b);
+    let previous = SetDCBrushColor(dc, bgr(color));
+    FillRect(dc, &r, GetStockObject(DC_BRUSH));
+    SetDCBrushColor(dc, previous);
+}
+// The editor overlays an existing capture, so an opaque D2D frame would
+// erase the image below the toolbar. Use the existing GDI+ context API.
+unsafe fn smooth_round(dc: HDC, r: RECT, rgb: u32, radius: i32) -> bool {
+    let diameter = (radius * 2).min(r.right - r.left).min(r.bottom - r.top);
+    let mut g = null_mut();
+    let mut path = null_mut();
+    let mut brush = null_mut();
+    if diameter <= 0 || gp::GdipCreateFromHDC(dc, &mut g) != 0 {
+        return false;
+    }
+    let d = diameter as f32;
+    let ok = gp::GdipSetSmoothingMode(g, gp::SmoothingModeAntiAlias) == 0
+        && gp::GdipSetPixelOffsetMode(g, gp::PixelOffsetModeHalf) == 0
+        && gp::GdipCreateSolidFill(0xff000000 | rgb, &mut brush) == 0
+        && gp::GdipCreatePath(gp::FillModeWinding, &mut path) == 0
+        && [
+            (r.left, r.top, 180.),
+            (r.right - diameter, r.top, 270.),
+            (r.right - diameter, r.bottom - diameter, 0.),
+            (r.left, r.bottom - diameter, 90.),
+        ]
+        .into_iter()
+        .all(|(x, y, start)| gp::GdipAddPathArc(path, x as f32, y as f32, d, d, start, 90.) == 0)
+        && gp::GdipClosePathFigure(path) == 0
+        && gp::GdipFillPath(g, brush.cast(), path) == 0;
+    if !path.is_null() {
+        gp::GdipDeletePath(path);
+    }
+    if !brush.is_null() {
+        gp::GdipDeleteBrush(brush.cast());
+    }
+    gp::GdipDeleteGraphics(g);
+    ok
 }
 pub unsafe fn rounded(dc: HDC, r: RECT, color: u32, radius: i32) {
-    let brush = CreateSolidBrush(bgr(color));
-    let old = SelectObject(dc, brush);
+    if smooth_round(dc, r, color, radius) {
+        return;
+    }
+    let old = SelectObject(dc, GetStockObject(DC_BRUSH));
+    let previous = SetDCBrushColor(dc, bgr(color));
     let prior = SelectObject(dc, GetStockObject(NULL_PEN));
     RoundRect(
         dc,
@@ -187,8 +257,8 @@ pub unsafe fn rounded(dc: HDC, r: RECT, color: u32, radius: i32) {
         radius * 2,
     );
     SelectObject(dc, prior);
+    SetDCBrushColor(dc, previous);
     SelectObject(dc, old);
-    DeleteObject(brush);
 }
 // Draw small indicators independent of the glyphs available in the UI font.
 pub unsafe fn indicator(dc: HDC, points: [(i32, i32); 3], width: i32, color: u32) {
@@ -220,6 +290,7 @@ pub unsafe fn draw_ink(dc: HDC, marks: &[Stroke], dx: f32, dy: f32) -> bool {
     }
     gp::GdipSetSmoothingMode(g, gp::SmoothingModeAntiAlias);
     let mut ok = true;
+    let mut pts = Vec::new();
     for s in marks {
         let mut pen = null_mut();
         if gp::GdipCreatePen1(s.rgb | 0xff000000, s.width as f32, gp::UnitPixel, &mut pen) != 0 {
@@ -229,14 +300,11 @@ pub unsafe fn draw_ink(dc: HDC, marks: &[Stroke], dx: f32, dy: f32) -> bool {
         gp::GdipSetPenStartCap(pen, gp::LineCapRound);
         gp::GdipSetPenEndCap(pen, gp::LineCapRound);
         gp::GdipSetPenLineJoin(pen, gp::LineJoinRound);
-        let pts: Vec<_> = s
-            .points
-            .iter()
-            .map(|p| gp::PointF {
-                X: p.x as f32 - dx,
-                Y: p.y as f32 - dy,
-            })
-            .collect();
+        pts.clear();
+        pts.extend(s.points.iter().map(|p| gp::PointF {
+            X: p.x as f32 - dx,
+            Y: p.y as f32 - dy,
+        }));
         let status = match pts.len() {
             0 => 0,
             1 => gp::GdipDrawLine(g, pen, pts[0].X, pts[0].Y, pts[0].X + 0.1, pts[0].Y),

@@ -1,6 +1,6 @@
 use super::*;
 
-fn wait_until(what: &str, test: impl Fn() -> bool) {
+pub(super) fn wait_until(what: &str, test: impl Fn() -> bool) {
     let start = Instant::now();
     while !test() {
         assert!(
@@ -120,6 +120,7 @@ fn interrupted_process_restarts_both_hubs() {
     let offset = a.shared.model.lock().unwrap().resumed_at;
     eprintln!("restarted at {offset} bytes, source {} bytes", data.len());
     assert!(offset > 4 * 1024 * 1024 && offset < data.len() as u64);
+    b.poll_notice(|_| panic!("restored text must not overwrite the clipboard"));
     assert_eq!(b.text().as_deref(), Some("未复制的文本 🐈"));
     b.copied();
     assert_eq!(
@@ -143,7 +144,7 @@ fn interrupted_process_restarts_both_hubs() {
     assert_eq!(fs::read_dir(&inbox).unwrap().count(), 3);
 }
 
-fn durable(dir: &Path, key: &Identity, peer: &Identity) -> Hub {
+pub(super) fn durable(dir: &Path, key: &Identity, peer: &Identity) -> Hub {
     let shared = core(dir, "fixture");
     shared
         .vault
@@ -162,6 +163,56 @@ fn durable(dir: &Path, key: &Identity, peer: &Identity) -> Hub {
         tx: mpsc::sync_channel(1).0,
         text_tx: mpsc::sync_channel(1).0,
     }
+}
+
+#[test]
+fn clipboard_only_consumes_fresh_successful_deliveries() {
+    let l = tempdir().unwrap();
+    let r = tempdir().unwrap();
+    let ka = Identity::generate().unwrap();
+    let kb = Identity::generate().unwrap();
+    let a = durable(l.path(), &ka, &kb);
+    let b = durable(r.path(), &kb, &ka);
+    let send = |text: &str| {
+        let (sent, received) = exchange(
+            &a.shared,
+            &b.shared,
+            &ka,
+            &kb,
+            kb.id(),
+            Some(Payload::Text(text.into())),
+            true,
+        );
+        sent.unwrap();
+        received.unwrap();
+    };
+    send("手动复制");
+    assert!(b.poll_notice(|_| false).contains("打开快传"));
+    b.poll_notice(|_| panic!("do not retry a failed copy on refresh"));
+    send("你好 👋\nMac ⇄ PC");
+    let notice = b.poll_notice(|text| {
+        assert_eq!(text, "你好 👋\nMac ⇄ PC");
+        send("下一条");
+        true
+    });
+    assert!(notice.contains("可直接粘贴"));
+    assert!(b
+        .poll_notice(|text| text == "下一条")
+        .contains("可直接粘贴"));
+    b.poll_notice(|_| panic!("do not copy twice"));
+    assert_eq!(b.view().texts, 1);
+    assert_eq!(b.text().as_deref(), Some("手动复制"));
+    let trust = b.shared.model.lock().unwrap().trust.clone();
+    let vault = b.shared.vault.get().unwrap();
+    let saved = vault.queue(&trust, &b.shared.inbox).unwrap();
+    assert_eq!(saved.texts.len(), 1);
+    assert_eq!(saved.texts[0].1, "手动复制");
+    b.copied();
+    assert!(vault
+        .queue(&trust, &b.shared.inbox)
+        .unwrap()
+        .texts
+        .is_empty());
 }
 
 #[test]
@@ -195,14 +246,18 @@ fn one_restart(sender: bool, crash: bool) {
         .vault
         .get()
         .unwrap()
-        .prepare(&kb.id(), Payload::Paths(vec![source]), 0, &av)
+        .prepare(
+            &kb.id(),
+            Payload::Paths(vec![source]),
+            &AtomicBool::new(false),
+        )
         .unwrap();
     let front = listener();
     let end = listener();
     let addr = end.local_addr().unwrap();
     let job = Job {
         id: kb.id(),
-        epoch: 0,
+        cancelled: a.shared.model.lock().unwrap().send_flag(&kb.id()),
         bytes: 0,
         body: None,
         peer: Endpoint {
@@ -224,7 +279,11 @@ fn one_restart(sender: bool, crash: bool) {
         let receive = pool.spawn(|| bv.incoming(&kb, accept(&end)));
         let cut = 30 * 1024 * 1024 + 357;
         assert_eq!(
-            proxy(accept(&front), TcpStream::connect(addr).unwrap(), cut),
+            proxy(
+                accept(&front),
+                TcpStream::connect(addr).unwrap(),
+                Some((cut, &bv))
+            ),
             cut
         );
         wait_until("both paused", || a.view().waiting && b.view().waiting);
@@ -239,7 +298,7 @@ fn one_restart(sender: bool, crash: bool) {
             let a = durable(l.path(), &ka, &kb);
             let new = pool.spawn(|| bv.incoming(&kb, accept(&end)));
             let relay =
-                pool.spawn(|| proxy(accept(&front), TcpStream::connect(addr).unwrap(), u64::MAX));
+                pool.spawn(|| proxy(accept(&front), TcpStream::connect(addr).unwrap(), None));
             send(&a.shared).unwrap();
             new.join().unwrap().unwrap();
             receive.join().unwrap().unwrap();
@@ -266,7 +325,7 @@ fn one_restart(sender: bool, crash: bool) {
             };
             let b = durable(r.path(), &kb, &ka);
             let relay =
-                pool.spawn(|| proxy(accept(&front), TcpStream::connect(addr).unwrap(), u64::MAX));
+                pool.spawn(|| proxy(accept(&front), TcpStream::connect(addr).unwrap(), None));
             av.changed.notify_all();
             b.shared.incoming(&kb, accept(&end)).unwrap();
             sent.join().unwrap().unwrap();
@@ -343,6 +402,14 @@ fn exit_drains_pending_jobs_and_cancel_survives_restart() {
     let hub = launch(dir);
     wait_until("relaunch", || !hub.view().local.is_empty());
     assert_eq!(hub.view().pending, 0);
+    // The legacy purge action must also stop listening while its handle lives.
+    let port = hub.shared.model.lock().unwrap().port;
+    assert_ne!(port, 0);
+    hub.disable();
+    wait_until("listener closed", || {
+        hub.shared.model.lock().unwrap().port == 0
+    });
+    assert_eq!(hub.view().target, peer.id());
 }
 
 struct Interrupted<'a> {
@@ -386,6 +453,31 @@ fn incomplete<'a>(root: &Path, encoded: &'a mut Vec<u8>) -> Interrupted<'a> {
     input.data.set_position(input.saved.cursor);
     input.quit = false;
     input
+}
+
+#[test]
+fn resume_inside_a_numbered_maximum_length_directory() {
+    let dir = tempdir().unwrap();
+    let name = "图".repeat(80);
+    let existing = dir.path().join(&name);
+    fs::create_dir(&existing).unwrap();
+    let mut bytes = vec![];
+    let mut report = |_: &str, _, _, _| Ok(());
+    let mut pump = Pump::new(&mut report);
+    pump.send(&mut bytes, Payload::Paths(vec![existing]))
+        .unwrap();
+    let after_folder = 4 + u32::from_be_bytes(bytes[..4].try_into().unwrap()) as usize;
+    let mut input = Interrupted {
+        data: io::Cursor::new(&bytes[..after_folder]),
+        saved: Checkpoint::default(),
+        quit: true,
+    };
+    assert!(pump.receive(&mut input, dir.path()).is_err());
+    input.data = io::Cursor::new(&bytes[..]);
+    input.data.set_position(input.saved.cursor);
+    let receipt = pump.receive(&mut input, dir.path()).unwrap();
+    assert_eq!(receipt.first, format!("{name} (1)"));
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
 }
 
 #[test]
@@ -469,6 +561,14 @@ fn lost_file_receipt_survives_restart_and_does_not_create_a_copy() {
             drop(link);
         });
         assert_eq!(fs::read_dir(&b.shared.inbox).unwrap().count(), 1);
+        let batch = b.poll(|_| false);
+        assert_eq!(batch.arrivals.len(), usize::from(first));
+        if first {
+            assert!(
+                matches!(&batch.arrivals[0], Arrival::Files {item: Some(name), ..} if name == "Luma.png")
+            );
+        }
+        assert_eq!(batch.notice, if first { "已收到 · Luma.png" } else { "" });
     }
 }
 
@@ -496,7 +596,11 @@ fn many_small_files_and_zero_length_with_journal() {
     let sender = &*a.shared;
     let v = sender.vault.get().unwrap();
     let ticket = v
-        .prepare(&kb.id(), Payload::Paths(vec![folder]), 0, sender)
+        .prepare(
+            &kb.id(),
+            Payload::Paths(vec![folder]),
+            &AtomicBool::new(false),
+        )
         .unwrap();
     let port = listener();
     let job = Job {
@@ -509,7 +613,7 @@ fn many_small_files_and_zero_length_with_journal() {
         },
         body: None,
         bytes: 0,
-        epoch: 0,
+        cancelled: a.shared.model.lock().unwrap().send_flag(&kb.id()),
     };
     thread::scope(|pool| {
         let receive = pool.spawn(|| b.shared.incoming(&kb, accept(&port)));
@@ -524,6 +628,7 @@ fn many_small_files_and_zero_length_with_journal() {
         n as f64 / before.elapsed().as_secs_f64()
     );
     let batch = b.shared.inbox.join("batch");
+    assert_eq!(b.poll_notice(|_| false), "已收到 · batch");
     assert_eq!(fs::read_dir(&batch).unwrap().count(), n);
     for i in 0..n {
         assert_eq!(
@@ -543,7 +648,11 @@ fn activated_job_does_not_start_over_on_a_reset_inbox() {
     let b = durable(right.path(), &kb, &ka);
     let v = a.shared.vault.get().unwrap();
     let t = v
-        .prepare(&kb.id(), Payload::Image(vec![19; 32]), 0, &a.shared)
+        .prepare(
+            &kb.id(),
+            Payload::Image(vec![19; 32]),
+            &AtomicBool::new(false),
+        )
         .unwrap();
     v.activate(&t).unwrap();
     let trust = a.shared.model.lock().unwrap().trust.clone();
@@ -565,7 +674,7 @@ fn activated_job_does_not_start_over_on_a_reset_inbox() {
         },
         body: None,
         bytes: 0,
-        epoch: 0,
+        cancelled: a.shared.model.lock().unwrap().send_flag(&kb.id()),
     };
     thread::scope(|pool| {
         let remote = pool.spawn(|| b.shared.incoming(&kb, accept(&port)));
@@ -589,7 +698,11 @@ fn disable_removes_queued_and_unread_content_without_erasing_pairing() {
     let trust = hub.shared.model.lock().unwrap().trust.clone();
     let key = (peer.id(), [7; 16]);
     let t = v
-        .prepare(&peer.id(), Payload::Text("pending".into()), 0, &hub.shared)
+        .prepare(
+            &peer.id(),
+            Payload::Text("pending".into()),
+            &AtomicBool::new(false),
+        )
         .unwrap();
     v.activate(&t).unwrap();
     v.put(&key, Record::Text("not copied".into())).unwrap();
@@ -674,7 +787,11 @@ fn changed_source_on_disk_cannot_be_spliced_into_a_saved_job() {
     fs::write(&path, vec![1; 5 * 1024 * 1024]).unwrap();
     let v = a.shared.vault.get().unwrap();
     let t = v
-        .prepare(&kb.id(), Payload::Paths(vec![path.clone()]), 0, &a.shared)
+        .prepare(
+            &kb.id(),
+            Payload::Paths(vec![path.clone()]),
+            &AtomicBool::new(false),
+        )
         .unwrap();
     fs::write(&path, b"different file").unwrap();
     let plan = Vault::new(tmp.path(), &ka).unwrap().load(&t).unwrap();

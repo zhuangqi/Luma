@@ -18,10 +18,12 @@ endif
 ARCH := $(shell uname -m)
 APP := build/Luma.app
 BIN := $(APP)/Contents/MacOS/Luma
-RUST_SRC := $(shell find crates -name '*.rs')
+# Cargo tracks test modules for core-test. They are absent from the release
+# archive and editing them would otherwise leave it perpetually out of date.
+RUST_SRC := $(shell find crates -name '*.rs' ! -name 'tests.rs' ! -path '*/tests/*')
 SWIFT_SRC := $(wildcard apps/macos/Sources/*.swift)
 SWIFT_FLAGS := -swift-version 5 -target $(ARCH)-apple-macosx14.0 -O -whole-module-optimization -import-objc-header crates/luma-core/include/luma.h
-.PHONY: all macos run test ui-test core-test transfer-test windows format
+.PHONY: all macos run test ui-test core-test transfer-test windows format lint windows-lint
 all: macos
 macos: $(BIN)
 
@@ -45,7 +47,7 @@ core-test:
 transfer-test:
 	env cargo test --locked -p luma-transfer -- --include-ignored --nocapture
 
-build/Check: $(SWIFT_SRC) apps/macos/Tests/Verify.swift crates/luma-core/include/luma.h target/release/libluma_core.a build/Luma.icns
+build/Check: $(SWIFT_SRC) apps/macos/Tests/Verify.swift crates/luma-core/include/luma.h target/release/libluma_core.a build/Luma.icns Makefile
 	xcrun swiftc $(filter-out -O -whole-module-optimization,$(SWIFT_FLAGS)) $(filter-out apps/macos/Sources/Entry.swift,$(SWIFT_SRC)) apps/macos/Tests/Verify.swift target/release/libluma_core.a -o build/Check
 
 test: core-test macos build/Check
@@ -56,6 +58,13 @@ ui-test: build/Check
 
 windows: build/Luma.ico
 	./scripts/cross-windows.sh
+
+lint:
+	env cargo fmt --all -- --check
+	env cargo clippy --locked --workspace --all-targets -- -D warnings
+
+windows-lint:
+	./scripts/cross-windows.sh lint
 
 format:
 	env cargo fmt --all

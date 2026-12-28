@@ -18,7 +18,7 @@ struct DropFace: View {
       }
       if state.selected != nil || (state.texts > 0 && model.latest() != nil) { Divider() }
       if state.texts > 0, let url = model.latest() {
-        Button("发送上次截图") { model.send([url]) }.disabled(!state.ready)
+        Button("发送上次截图") { model.send([url]) }.disabled(!state.canSend)
       }
       if let peer = state.selected {
         Button("解除与 \(peer.name) 的配对", role: .destructive) { model.action("forget", peer.id) }
@@ -57,12 +57,13 @@ struct DropFace: View {
               Text(String(state.prompt.suffix(6))).font(.system(size: 24, weight: .semibold))
                 .monospacedDigit()
             }
+            let token = state.token
             HStack(spacing: 20) {
-              Button("拒绝") { model.action("confirm", "no", state.token) }.buttonStyle(.bordered)
-              Button("一致，配对") { model.action("confirm", "yes", state.token) }.buttonStyle(
+              Button("拒绝") { model.action("confirm", "no", token) }.buttonStyle(.bordered)
+              Button("一致，配对") { model.action("confirm", "yes", token) }.buttonStyle(
                 .borderedProminent
               ).tint(.accentColor)
-            }
+            }.id(token)
           }.padding(12)
         } else {
           Button {
@@ -96,13 +97,14 @@ struct DropFace: View {
           } label: {
             Label("发送上次截图", systemImage: "viewfinder")
           }
-          .disabled(!state.ready || model.latest() == nil)
+          .disabled(!state.canSend || model.latest() == nil)
         }
         Spacer()
-        if state.pending > 0 {
-          Button("取消发送 (\(state.pending))") { model.action("cancel") }
-        } else if state.waiting {
-          Button("取消接收") { model.action("cancel") }
+        if state.pending > 0 || state.waiting {
+          let token = state.cancelToken
+          Button(state.pending > 0 ? "取消发送 (\(state.pending))" : "取消接收") {
+            model.action("cancel_at", "", token)
+          }.id(token)
         } else {
           Button {
             model.openInbox()

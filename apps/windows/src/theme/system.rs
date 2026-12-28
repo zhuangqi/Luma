@@ -110,7 +110,20 @@ unsafe fn read_colors(settings: Option<&UISettings>) -> WindowColors {
         };
         if let (Some(bg), Some(fg)) = (rgb(UIColorType::Background), rgb(UIColorType::Foreground)) {
             if bg != fg {
-                return WindowColors::new(bg, fg, false);
+                let mut colors = WindowColors::new(bg, fg, false);
+                let dark = colors.dark_frame();
+                if let Some(accent) = rgb(if dark {
+                    UIColorType::AccentLight2
+                } else {
+                    UIColorType::AccentDark1
+                }) {
+                    // Keep contrast with the foreground used on filled buttons.
+                    let level = super::brightness(accent);
+                    if (dark && level > 145_000) || (!dark && level < 120_000) {
+                        colors.accent = accent;
+                    }
+                }
+                return colors;
             }
         }
     }

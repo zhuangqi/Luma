@@ -1,4 +1,6 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
+#[cfg(windows)]
+mod canvas;
 #[cfg(any(windows, test))]
 mod dib;
 #[cfg(any(windows, test))]
@@ -9,6 +11,8 @@ mod editor;
 mod graphics;
 #[cfg(windows)]
 mod host;
+#[cfg(windows)]
+mod notifications;
 #[cfg(windows)]
 mod quick_drop;
 #[cfg(windows)]

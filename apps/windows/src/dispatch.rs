@@ -1,17 +1,17 @@
 use std::cell::RefCell;
 
 // Menus and modal dialogs can pump nested window messages while the outer
-// handler still owns the app. The save result lives in the channel, so always
-// check it when that handler returns, even if a nested wake-up was skipped.
+// handler still owns the app. Check queued results and dirty flags when that
+// handler returns, even if a nested wake-up was skipped.
 pub fn dispatch<T, R>(
     slot: &RefCell<Option<T>>,
     handle: impl FnOnce(&mut T) -> Option<R>,
-    check_save: impl FnOnce(&mut T),
+    on_return: impl FnOnce(&mut T),
 ) -> Option<R> {
     let mut guard = slot.try_borrow_mut().ok()?;
     let app = guard.as_mut()?;
     let result = handle(app);
-    check_save(app);
+    on_return(app);
     result
 }
 

@@ -96,6 +96,10 @@ pub extern "C" fn luma_all(s: &mut Session) {
     s.all();
 }
 #[no_mangle]
+pub extern "C" fn luma_preview_offset(s: &Session) -> Point {
+    s.preview_offset()
+}
+#[no_mangle]
 pub extern "C" fn luma_stroke(s: &Session, index: usize) -> StrokeView {
     match s.strokes.get(index) {
         Some(t) => StrokeView {
@@ -201,9 +205,22 @@ pub unsafe extern "C" fn luma_drop_free(h: *mut Hub) {
 pub extern "C" fn luma_drop_view(h: &Hub) -> *mut c_char {
     returned(serde_json::to_string(&h.view()).unwrap_or_default())
 }
+fn clipboard(copy: extern "C" fn(*const c_char) -> u8) -> impl FnOnce(&str) -> bool {
+    move |text| CString::new(text).is_ok_and(|s| copy(s.as_ptr()) != 0)
+}
 #[no_mangle]
-pub extern "C" fn luma_drop_notice(h: &Hub) -> *mut c_char {
-    returned(h.notice())
+pub extern "C" fn luma_drop_poll_view(
+    h: &Hub,
+    copy_text: extern "C" fn(*const c_char) -> u8,
+) -> *mut c_char {
+    returned(serde_json::to_string(&h.poll(clipboard(copy_text))).unwrap_or_default())
+}
+#[no_mangle]
+pub extern "C" fn luma_drop_poll(
+    h: &Hub,
+    copy_text: extern "C" fn(*const c_char) -> u8,
+) -> *mut c_char {
+    returned(h.poll_notice(clipboard(copy_text)))
 }
 #[no_mangle]
 pub extern "C" fn luma_drop_text(h: &Hub) -> *mut c_char {
@@ -242,6 +259,10 @@ pub unsafe extern "C" fn luma_drop_action(
             h.cancel();
             Ok(())
         }
+        b"cancel_at" => {
+            h.cancel_at(token);
+            Ok(())
+        }
         b"copied" => {
             h.copied();
             Ok(())
@@ -255,8 +276,62 @@ pub unsafe extern "C" fn luma_drop_action(
 }
 #[no_mangle]
 pub unsafe extern "C" fn luma_drop_image(h: &Hub, p: *const u8, len: usize) -> *mut c_char {
-    if p.is_null() || len > transfer::MAX_IMAGE {
+    luma_drop_bitmap(h, p, len, None)
+}
+
+type PngSink = unsafe extern "C" fn(*mut c_void, *const u8, usize);
+type BitmapEncoder = extern "C" fn(*const u8, usize, *mut c_void, PngSink);
+
+fn encode_bitmap(bytes: &[u8], encode: BitmapEncoder) -> std::io::Result<Vec<u8>> {
+    unsafe extern "C" fn save(context: *mut c_void, p: *const u8, len: usize) {
+        if !p.is_null() && (1..=transfer::MAX_IMAGE).contains(&len) {
+            // The synchronous encoder returns our original context and
+            // lends a contiguous buffer for this callback only.
+            *context.cast::<Vec<u8>>() = std::slice::from_raw_parts(p, len).to_vec();
+        }
+    }
+    let mut png = Vec::<u8>::new();
+    encode(bytes.as_ptr(), bytes.len(), (&raw mut png).cast(), save);
+    if !png.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Err(std::io::Error::other("图片转换失败或超过大小限制"));
+    }
+    Ok(png)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn luma_drop_bitmap(
+    h: &Hub,
+    p: *const u8,
+    len: usize,
+    encode: Option<BitmapEncoder>,
+) -> *mut c_char {
+    if p.is_null() || !(1..=transfer::MAX_IMAGE).contains(&len) {
         return returned("图片为空或过大".into());
     }
-    outcome(h.send(Payload::Image(std::slice::from_raw_parts(p, len).to_vec())))
+    let bytes = std::slice::from_raw_parts(p, len).to_vec();
+    outcome(h.send(match encode {
+        Some(encode) => Payload::bitmap(bytes, move |data| encode_bitmap(data, encode)),
+        None => Payload::Image(bytes),
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bitmap_encoder_borrows_input_and_returns_owned_png() {
+        extern "C" fn convert(p: *const u8, len: usize, context: *mut c_void, sink: PngSink) {
+            let input = unsafe { std::slice::from_raw_parts(p, len) };
+            let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+            out.extend_from_slice(input);
+            unsafe { sink(context, out.as_ptr(), out.len()) };
+        }
+        extern "C" fn skip(_: *const u8, _: usize, _: *mut c_void, _: PngSink) {}
+        assert_eq!(
+            encode_bitmap(b"bitmap", convert).unwrap(),
+            b"\x89PNG\r\n\x1a\nbitmap"
+        );
+        assert!(encode_bitmap(b"invalid", skip).is_err());
+    }
 }

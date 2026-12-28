@@ -130,14 +130,18 @@ struct Snapshot: Sendable {
     return result
   }
   func png() throws -> Data {
-    let data = NSMutableData()
-    guard
-      let target = CGImageDestinationCreateWithData(data, UTType.png.identifier as CFString, 1, nil)
-    else { throw Failure("无法创建 PNG 文件") }
-    CGImageDestinationAddImage(target, try rendered(), nil)
-    guard CGImageDestinationFinalize(target) else { throw Failure("PNG 编码失败") }
-    return data as Data
+    try pngData(for: rendered())
   }
+}
+
+func pngData(for image: CGImage) throws -> Data {
+  let data = NSMutableData()
+  guard
+    let target = CGImageDestinationCreateWithData(data, UTType.png.identifier as CFString, 1, nil)
+  else { throw Failure("无法创建 PNG 文件") }
+  CGImageDestinationAddImage(target, image, nil)
+  guard CGImageDestinationFinalize(target) else { throw Failure("PNG 编码失败") }
+  return data as Data
 }
 
 struct Failure: LocalizedError {

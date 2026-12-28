@@ -11,7 +11,7 @@ git clone https://github.com/zhuangqi/Luma.git
 cd Luma
 ```
 
-默认检出 `main`。要构建 v0.1.0，在克隆后运行 `git switch --detach v0.1.0`。该标签不含 Windows 启动脚本，需使用下方的[手动构建命令](#手动构建与测试)。
+默认检出 `main`。要构建 v0.1.0，在克隆后运行 `git switch --detach v0.1.0`。该标签不含 `make lint`、`make windows-lint` 和 Windows 启动脚本。在 Windows 上请使用下方的[手动构建命令](#手动构建与测试)。
 
 ### macOS
 
@@ -20,10 +20,13 @@ cd Luma
 | 命令 | 用途 |
 | --- | --- |
 | `make macos` | 只构建应用，输出到 `build/Luma.app`。 |
+| `make lint` | 检查 Rust 格式并运行当前平台的 Clippy。 |
 | `make core-test` | 运行 Rust 工作区测试，对应 `cargo test --locked --workspace`。 |
 | `make test` | 运行工作区测试，构建应用并执行 Swift 回归测试，覆盖 C 接口、渲染、PNG、文件登记、偏好设置与录屏权限。 |
 | `make ui-test` | 在已登录的 macOS 桌面测试菜单、快捷键、权限提示和深浅色布局。使用合成画面、临时快捷键和独立剪贴板，预览输出到 `build/test-*.png`。 |
 | `make transfer-test` | 包含默认跳过的快传测试，覆盖设备发现、配对、断线、进程退出、重启续传和取消。设备发现用例需要回环组播。 |
+
+测量快传时可在已配置 Cargo 的终端运行 `LUMA_TEST_MIB=256 LUMA_TEST_FILES=2000 cargo test --locked --release -p luma-transfer -- --include-ignored --nocapture --test-threads=2`。测试使用临时目录，在回环接口上传输大文件和 2,000 个小文件。吞吐量仅供同机比较。发现设备的用例需要系统允许回环组播。
 
 #### 本地签名与调试
 
@@ -68,6 +71,8 @@ make windows
 
 [交叉编译脚本](../scripts/cross-windows.sh) 会将图标同步到 `apps/windows/Luma.ico`，输出未签名的 `build/Luma.exe`。更换图标时，按[图标说明](../assets/README.md)替换原稿，再执行 `make macos windows`。
 
+在同一交叉编译环境运行 `make windows-lint` 可检查 Windows 专用代码和测试。两个检查目标使用 Clippy，`make lint` 还需要 rustfmt。Windows 客户端测试使用合成截图比对移动预览与导出像素，并在临时目录验证清理时间和策略切换。
+
 ## 代码和边界
 
 macOS 和 Windows 的设置窗口、快传面板都跟随各自系统的浅色或深色外观。菜单层级、快捷键、背景用色和验收方法见 [Luma 设计规范](design.md)。
@@ -79,7 +84,7 @@ macOS 和 Windows 的设置窗口、快传面板都跟随各自系统的浅色�
 | [`crates/luma-core/include/luma.h`](../crates/luma-core/include/luma.h) | Swift 使用的 C ABI |
 | [`crates/luma-transfer`](../crates/luma-transfer) | 设备发现、配对、TLS 直连、独立文本队列、加密任务记录和跨重启续传 |
 | [`apps/macos`](../apps/macos) | SwiftUI 设置、Carbon 全局快捷键、ScreenCaptureKit 和分层 AppKit 画布 |
-| [`apps/windows`](../apps/windows) | Rust 直接调用 Win32、GDI 单帧抓取和 GDI+ 标注，后台 PNG 编码 |
+| [`apps/windows`](../apps/windows) | Win32、Direct2D 与 DirectWrite 界面、WinRT 接收通知、GDI 单帧抓取、GDI+ 标注和后台 PNG 编码 |
 | [`assets`](../assets) | 图标原稿和生成说明 |
 
 首版每次选区限于一台显示器。Mac 允许在任一显示器框选，Windows 捕获触发时鼠标所在的显示器。对受系统保护的窗口可能得到空白内容。Windows 使用 SDR 输出，HDR 和混合缩放仍需实机验证。翻译和 OCR 留待后续版本。
@@ -106,3 +111,4 @@ macOS 和 Windows 的设置窗口、快传面板都跟随各自系统的浅色�
 2. 在 Finder 和资源管理器拖文件到右边缘，确认浮窗出现后释放即可发送。关闭浮窗测试直发和后台接收，重启确认默认设备不变，断开网络和解除配对后确认不会误发。
 3. 在两端分别发起一次大文件夹传输。传输中断开 Wi-Fi，待浮窗显示等待状态后恢复网络。确认无需点按即可继续，已完成的文件没有重复副本，最终文件摘要与源文件相同。重复测试，在等待时取消，确认联网后不会恢复已取消的任务。
 4. 在大文件传输中分别退出发送端、接收端和两端，再次打开后检查恢复进度、文件摘要和同名副本。两端开启「开机启动」，重启登录并恢复网络，确认无需打开浮窗。传输中排队图片，确认重启后能按顺序送达，未复制的文本仍可复制。
+5. 按[接收通知验收步骤](transfer-ui-proposal.md#实机验收)测试两端的通知、历史消息点击和关闭快传后的行为。

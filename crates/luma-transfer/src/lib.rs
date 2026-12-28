@@ -1,12 +1,15 @@
 //! Local-only transfer engine shared by the two native hosts.
 //! Discovery is an address book, never an authority for a trusted identity.
+mod feedback;
 mod files;
+pub use feedback::Arrival;
+use feedback::{Notice, Notices};
 mod journal;
 use journal::{Record, Ticket, Vault};
 mod resume;
 mod tls;
 use files::*;
-pub use files::{Payload, MAX_IMAGE, MAX_TEXT};
+pub use files::{valid_received_name, Payload, MAX_IMAGE, MAX_TEXT};
 use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -74,42 +77,98 @@ pub struct View {
     pub prompt: String,
     pub token: usize,
     pub pending: usize,
+    #[serde(rename = "cancelToken")]
+    pub cancel_token: usize,
     pub progress: i32,
     pub waiting: bool,
     pub detail: String,
     pub texts: usize,
     pub notice: String,
+    pub feedback: String,
+    pub arrivals: Vec<Arrival>,
+    #[serde(rename = "autoHide")]
+    pub auto_hide: bool,
     pub local: String,
 }
 struct Pair {
+    pin: String,
     token: usize,
     prompt: String,
     tx: mpsc::SyncSender<bool>,
+}
+#[derive(Clone, Copy)]
+enum Scope<'a> {
+    Outgoing,
+    Peer(&'a str),
+    All,
+}
+impl Scope<'_> {
+    fn outgoing(self, pin: &str) -> bool {
+        !matches!(self, Self::Peer(id) if id != pin)
+    }
+    fn incoming(self, pin: &str) -> bool {
+        !matches!(self, Self::Outgoing) && self.outgoing(pin)
+    }
 }
 #[derive(Default)]
 struct Model {
     book: resume::Book,
     #[cfg(test)]
     resumed_at: u64,
-    paused: Option<resume::Key>,
     waiting: bool,
     trust: Trust,
     peers: HashMap<String, Endpoint>,
     status: String,
     pair: Option<Pair>,
-    pending: usize,
     buffered: usize,
     preparing: usize,
     accepting: usize,
     suspended: Vec<(resume::Key, i32)>,
+    // The same button can switch from cancelling a group of sends to a
+    // paused reception (or to another peer) while its click is in flight.
+    cancel_token: usize,
     progress: i32,
     detail: String,
-    texts: VecDeque<(Option<resume::Key>, String)>,
-    notice: String,
+    texts: VecDeque<(resume::Key, String)>,
+    // Only the newest live arrival is eligible. Never restore this marker from disk.
+    auto_copy_from: Option<(resume::Key, String)>,
+    notices: Notices,
     local: String,
     open: bool,
     port: u16,
-    active: HashMap<usize, (bool, TcpStream)>,
+    active: HashMap<usize, (Option<String>, TcpStream)>,
+    // Cancelled jobs can still be draining behind an offline peer. Keep
+    // counting them against the memory limit, but not in the UI.
+    outgoing: Vec<(String, Arc<AtomicBool>)>,
+}
+impl Model {
+    fn remove_suspended(&mut self, key: &resume::Key) -> bool {
+        let n = self.suspended.len();
+        self.suspended.retain(|(k, _)| k != key);
+        let changed = self.suspended.len() != n;
+        if changed {
+            self.cancel_token += 1;
+        }
+        changed
+    }
+    fn send_flag(&mut self, pin: &str) -> Arc<AtomicBool> {
+        let flag = Arc::new(AtomicBool::new(false));
+        self.outgoing.push((pin.to_owned(), flag.clone()));
+        flag
+    }
+    fn pending(&self) -> usize {
+        self.outgoing
+            .iter()
+            .filter(|(_, flag)| !flag.load(SeqCst))
+            .count()
+    }
+    fn finish_job(&mut self, flag: &Arc<AtomicBool>, bytes: usize) {
+        self.outgoing.retain(|(_, other)| !Arc::ptr_eq(flag, other));
+        if !flag.load(SeqCst) {
+            self.cancel_token += 1;
+        }
+        self.buffered -= bytes;
+    }
 }
 struct Shared {
     vault: std::sync::OnceLock<Vault>,
@@ -120,7 +179,6 @@ struct Shared {
     notify: Box<dyn Fn() + Send + Sync>,
     stop: AtomicBool,
     disabled: AtomicBool,
-    epoch: AtomicUsize,
     serial: AtomicUsize,
     pair_slot: Mutex<()>,
 }
@@ -128,7 +186,7 @@ struct Job {
     id: String,
     peer: Endpoint,
     body: Option<Payload>,
-    epoch: usize,
+    cancelled: Arc<AtomicBool>,
     bytes: usize,
 }
 pub struct Hub {
@@ -154,14 +212,13 @@ impl Hub {
             notify: Box::new(notify),
             stop: AtomicBool::new(false),
             disabled: AtomicBool::new(false),
-            epoch: AtomicUsize::new(0),
             serial: AtomicUsize::new(1),
             pair_slot: Mutex::new(()),
         });
         let core = shared.clone();
         thread::spawn(move || {
             if let Err(e) = core.serve([rx, text_rx]) {
-                core.message(format!("快传启动失败 · {e}"), true)
+                core.message(format!("快传启动失败 · {e}"), Notice::Message)
             }
         });
         Self {
@@ -171,6 +228,9 @@ impl Hub {
         }
     }
     pub fn view(&self) -> View {
+        self.snapshot(None)
+    }
+    fn snapshot(&self, batch: Option<Notices>) -> View {
         let m = self.shared.model.lock().unwrap();
         let mut peers: Vec<_> = m
             .trust
@@ -194,15 +254,15 @@ impl Hub {
                     online: true,
                 }),
         );
-        peers.sort_by_key(|p| (!p.trusted, !p.online, p.name.clone(), p.id.clone()));
-        let suspended = if m.pending == 0 && m.progress < 0 && !m.waiting {
+        let pending = m.pending();
+        let suspended = if pending == 0 && m.progress < 0 && !m.waiting {
             m.suspended
                 .last()
                 .and_then(|(key, percent)| m.trust.known.get(&key.0).map(|name| (name, *percent)))
         } else {
             None
         };
-        View {
+        let mut view = View {
             peers,
             target: m.trust.target.clone(),
             status: suspended.map_or_else(
@@ -215,7 +275,8 @@ impl Hub {
                 .map(|p| p.prompt.clone())
                 .unwrap_or_default(),
             token: m.pair.as_ref().map_or(0, |p| p.token),
-            pending: m.pending,
+            pending,
+            cancel_token: m.cancel_token,
             progress: suspended.map_or(m.progress, |(_, percent)| percent),
             waiting: m.waiting || suspended.is_some(),
             detail: if let Some((_, percent)) = suspended {
@@ -228,9 +289,25 @@ impl Hub {
                 m.detail.clone()
             },
             texts: m.texts.len(),
-            notice: m.notice.clone(),
+            notice: batch.as_ref().unwrap_or(&m.notices).summary(),
+            feedback: batch
+                .as_ref()
+                .map(Notices::local_feedback)
+                .unwrap_or_default(),
+            auto_hide: batch.as_ref().is_some_and(|n| n.only_sent())
+                && pending == 0
+                && suspended.is_none()
+                && !m.waiting
+                && m.progress < 0
+                && m.pair.is_none(),
+            arrivals: batch.map(Notices::into_arrivals).unwrap_or_default(),
             local: m.local.clone(),
-        }
+        };
+        drop(m);
+        view.peers.sort_unstable_by(|a, b| {
+            (!a.trusted, !a.online, &a.name, &a.id).cmp(&(!b.trusted, !b.online, &b.name, &b.id))
+        });
+        view
     }
     pub fn panel(&self, open: bool) {
         self.shared.model.lock().unwrap().open = open;
@@ -242,29 +319,6 @@ impl Hub {
                 let _ = p.tx.try_send(ok);
             }
         }
-    }
-    pub fn notice(&self) -> String {
-        std::mem::take(&mut self.shared.model.lock().unwrap().notice)
-    }
-    pub fn text(&self) -> Option<String> {
-        self.shared
-            .model
-            .lock()
-            .unwrap()
-            .texts
-            .front()
-            .map(|(_, text)| text.clone())
-    }
-    pub fn copied(&self) {
-        let copied = self.shared.model.lock().unwrap().texts.pop_front();
-        if let (Some((Some(key), _)), Some(vault)) = (copied, self.shared.vault.get()) {
-            if let Err(e) = vault.put(&key, Record::Closed(resume::DONE)) {
-                self.shared
-                    .message(format!("已复制，未能清除本地记录 · {e}"), true);
-                return;
-            }
-        }
-        self.shared.message("已复制收到的文本".into(), false)
     }
     pub fn select(&self, id: &str, forget: bool) -> io::Result<()> {
         self.shared.edit(|t| {
@@ -282,7 +336,11 @@ impl Hub {
             Ok(())
         })?;
         if forget {
-            self.interrupt(true)
+            if let Err(e) = self.interrupt(Scope::Peer(id)) {
+                self.shared
+                    .message("已解除配对，清除任务失败".into(), Notice::Status);
+                return Err(e);
+            }
         }
         self.shared.message(
             if forget {
@@ -291,7 +349,7 @@ impl Hub {
                 "已切换默认设备"
             }
             .into(),
-            false,
+            Notice::Status,
         );
         Ok(())
     }
@@ -332,18 +390,21 @@ impl Hub {
         if body.is_some() && !m.trust.known.contains_key(&id) {
             return Err(err("请先配对"));
         }
+        if body.is_some() && m.pair.is_some() {
+            return Err(err("请先完成设备配对"));
+        }
         if m.buffered + bytes > MAX_IMAGE
-            || m.pending >= 82
+            || m.outgoing.len() >= 82
             || self.shared.stop.load(SeqCst)
             || self.shared.disabled.load(SeqCst)
         {
             return Err(err("发送队列已满"));
         }
         let job = Job {
+            cancelled: m.send_flag(&id),
             id,
             peer,
             body,
-            epoch: self.shared.epoch.load(SeqCst),
             bytes,
         };
         let queue = if matches!(job.body, Some(Payload::Text(_))) {
@@ -351,71 +412,89 @@ impl Hub {
         } else {
             &self.tx
         };
-        queue
-            .try_send(job)
-            .map_err(|_| err("快传不可用或队列已满"))?;
+        if queue.try_send(job).is_err() {
+            m.outgoing.pop();
+            return Err(err("快传不可用或队列已满"));
+        }
         m.preparing += 1;
-        m.pending += 1;
+        m.cancel_token += 1;
         m.buffered += bytes;
-        if m.pending == 1 {
+        if m.pending() == 1 {
             m.status = "正在连接…".into();
             m.progress = -1;
+            m.waiting = false;
         }
         drop(m);
         (self.shared.notify)();
         Ok(())
     }
     pub fn cancel(&self) {
+        self.cancel_current(None);
+    }
+    /// Only act on the group of sends or reception shown in the native UI.
+    pub fn cancel_at(&self, token: usize) {
+        self.cancel_current(Some(token));
+    }
+    fn cancel_current(&self, token: Option<usize>) {
         let mut m = self.shared.model.lock().unwrap();
-        if m.pending == 0 {
-            let key = if m.waiting {
-                m.paused.take()
-            } else {
-                m.suspended.pop().map(|(key, _)| key)
-            };
-            if let Some(key) = key {
-                m.book.cancel(&key);
+        if token.is_some_and(|token| token != m.cancel_token) {
+            return;
+        }
+        if m.pending() == 0 {
+            // A live progress update can hide the cancel button without
+            // changing the suspended queue or its token.
+            if token.is_some() && !m.waiting && m.progress >= 0 {
+                return;
+            }
+            if let Some((key, _)) = m.suspended.pop() {
+                m.cancel_token += 1;
+                m.book.cancel(&key, true);
                 drop(m);
                 if let Some(vault) = self.shared.vault.get() {
                     if let Err(e) = vault.cancel(&key, &self.shared.inbox) {
-                        self.shared.message(format!("取消失败 · {e}"), true);
+                        self.shared
+                            .message(format!("取消失败 · {e}"), Notice::Message);
                         return;
                     }
                 }
-                self.shared.message("已取消接收".into(), false);
+                self.shared.message("已取消接收".into(), Notice::Status);
                 return;
             }
+            return;
         }
         drop(m);
-        self.interrupt(false)
+        match self.interrupt(Scope::Outgoing) {
+            Ok(()) => self.shared.message("已取消发送".into(), Notice::Status),
+            Err(e) => self
+                .shared
+                .message(format!("清除任务失败 · {e}"), Notice::Message),
+        }
     }
     pub fn disable(&self) {
         self.shared.disabled.store(true, SeqCst);
-        self.interrupt(true)
-    }
-    fn interrupt(&self, all: bool) {
-        self.shared.epoch.fetch_add(1, SeqCst);
-        self.shared.disconnect(all);
+        self.shared.shutdown();
         if let Some(vault) = self.shared.vault.get() {
-            if let Err(e) = vault.purge(all, &self.shared.inbox) {
-                self.shared.message(format!("清除任务失败 · {e}"), true);
+            if let Err(e) = vault.purge(Scope::All, &self.shared.inbox) {
+                self.shared
+                    .message(format!("清除任务失败 · {e}"), Notice::Message);
+                return;
             }
         }
+        self.shared.message("已停用快传".into(), Notice::Status);
+    }
+    fn interrupt(&self, scope: Scope<'_>) -> io::Result<()> {
+        self.shared.disconnect(scope);
+        if let Some(vault) = self.shared.vault.get() {
+            vault.purge(scope, &self.shared.inbox)?;
+        }
+        Ok(())
     }
 }
 impl Drop for Hub {
     fn drop(&mut self) {
         // A normal application exit suspends transfers. Explicit cancel/disable
-        // invalidates the epoch and removes the durable queue instead.
-        self.shared.stop.store(true, SeqCst);
-        self.shared.disconnect(true);
-        let port = self.shared.model.lock().unwrap().port;
-        if port != 0 {
-            let _ = TcpStream::connect_timeout(
-                &([127, 0, 0, 1], port).into(),
-                Duration::from_millis(100),
-            );
-        }
+        // invalidates the affected jobs and removes their durable records.
+        self.shared.shutdown();
         let m = self.shared.model.lock().unwrap();
         let _drained = self
             .shared
@@ -428,33 +507,58 @@ impl Drop for Hub {
 }
 
 impl Shared {
-    fn disconnect(&self, all: bool) {
+    fn shutdown(&self) {
+        if self.stop.swap(true, SeqCst) {
+            return;
+        }
+        self.disconnect(Scope::All);
+        let port = self.model.lock().unwrap().port;
+        if port != 0 {
+            // Wake a blocking accept even when the caller retains its handle.
+            let _ = TcpStream::connect_timeout(
+                &([127, 0, 0, 1], port).into(),
+                Duration::from_millis(100),
+            );
+        }
+    }
+    fn disconnect(&self, scope: Scope<'_>) {
         let mut m = self.model.lock().unwrap();
-        self.changed.notify_all();
-        if all {
-            m.book.clear(!self.stop.load(SeqCst));
-            m.suspended.clear();
-            if self.disabled.load(SeqCst) {
-                m.texts.clear()
+        let cancel = self.disabled.load(SeqCst) || !self.stop.load(SeqCst);
+        if cancel {
+            m.cancel_token += 1;
+            for (pin, flag) in &m.outgoing {
+                if scope.outgoing(pin) {
+                    flag.store(true, SeqCst);
+                }
+            }
+            m.suspended.retain(|(key, _)| !scope.incoming(&key.0));
+            m.texts.retain(|(key, _)| !scope.incoming(&key.0));
+            if m.auto_copy_from
+                .as_ref()
+                .is_some_and(|(key, _)| scope.incoming(&key.0))
+            {
+                m.auto_copy_from = None
             }
         }
-        if let Some(p) = &m.pair {
+        m.book.disconnect(scope, cancel);
+        if let Some(p) = m.pair.as_ref().filter(|p| scope.outgoing(&p.pin)) {
             let _ = p.tx.try_send(false);
         }
         for (outgoing, s) in m.active.values() {
-            if *outgoing || all {
+            if matches!(scope, Scope::All)
+                || outgoing.as_ref().is_some_and(|pin| scope.outgoing(pin))
+            {
                 let _ = s.shutdown(Shutdown::Both);
             }
         }
+        self.changed.notify_all();
     }
-    fn message(&self, msg: String, notice: bool) {
+    fn message(&self, msg: String, notice: Notice) {
         let mut m = self.model.lock().unwrap();
-        m.status = msg.clone();
+        m.notices.push(notice, &msg);
+        m.status = msg;
         m.waiting = false;
         m.progress = -1;
-        if notice {
-            m.notice = msg
-        }
         drop(m);
         (self.notify)();
     }
@@ -498,7 +602,7 @@ impl Shared {
         let restored = vault.queue(&trust, &self.inbox)?;
         self.vault.set(vault).map_err(|_| err("快传已启动"))?;
         if self.disabled.load(SeqCst) {
-            self.vault.get().unwrap().purge(true, &self.inbox)?;
+            self.vault.get().unwrap().purge(Scope::All, &self.inbox)?;
             return Ok(());
         }
         if self.stop.load(SeqCst) {
@@ -530,9 +634,22 @@ impl Shared {
         let fullname = service.get_fullname().to_owned();
         let events = mdns.browse(SERVICE).map_err(io::Error::other)?;
         mdns.register(service).map_err(io::Error::other)?;
+        let mut lanes = [Vec::new(), Vec::new()];
+        let recovering = !restored.jobs.is_empty();
         {
             let mut m = self.model.lock().unwrap();
-            m.pending = restored.jobs.len();
+            // A disable or orderly close may have overtaken discovery setup.
+            if self.stop.load(SeqCst) || self.disabled.load(SeqCst) {
+                drop(m);
+                let _ = mdns.unregister(&fullname);
+                let _ = mdns.shutdown();
+                return Ok(());
+            }
+            m.cancel_token += 1;
+            for ticket in restored.jobs {
+                let flag = m.send_flag(&ticket.pin);
+                lanes[ticket.text as usize].push((ticket, flag));
+            }
             m.texts = restored.texts;
             m.suspended = restored.suspended;
             m.trust = trust;
@@ -540,13 +657,13 @@ impl Shared {
             m.local = name;
         }
         self.message(
-            if restored.jobs.is_empty() {
-                "等待附近设备…"
-            } else {
+            if recovering {
                 "正在恢复上次传输…"
+            } else {
+                "等待附近设备…"
             }
             .into(),
-            false,
+            Notice::Status,
         );
         let s = self.clone();
         thread::spawn(move || {
@@ -600,12 +717,8 @@ impl Shared {
             }
         });
         // Keep short clipboard messages responsive while a large folder is streaming.
-        for (lane, rx) in queues.into_iter().enumerate() {
-            self.start_queue(
-                identity.clone(),
-                rx,
-                restored.jobs.iter().filter(|t| t.text == (lane == 1)),
-            );
+        for (rx, jobs) in queues.into_iter().zip(lanes) {
+            self.start_queue(identity.clone(), rx, jobs);
         }
         let count = Arc::new(AtomicUsize::new(0));
         while !self.stop.load(SeqCst) {
@@ -627,16 +740,17 @@ impl Shared {
         }
         let _ = mdns.unregister(&fullname);
         let _ = mdns.shutdown();
+        self.model.lock().unwrap().port = 0;
         Ok(())
     }
-    fn start_queue<'a>(
+    fn start_queue(
         self: &Arc<Self>,
         keys: Arc<Identity>,
         rx: mpsc::Receiver<Job>,
-        restored: impl Iterator<Item = &'a Ticket>,
+        restored: Vec<(Ticket, Arc<AtomicBool>)>,
     ) {
         let (ready, worker) = mpsc::channel();
-        for ticket in restored {
+        for (ticket, cancelled) in restored {
             let job = Job {
                 id: ticket.pin.clone(),
                 peer: Endpoint {
@@ -646,10 +760,10 @@ impl Shared {
                     pair_ready: true,
                 },
                 body: None,
-                epoch: 0,
+                cancelled,
                 bytes: 0,
             };
-            let _ = ready.send((job, Some(ticket.clone())));
+            let _ = ready.send((job, Some(ticket)));
         }
         // Serialize queued requests on the background lane even while an
         // earlier transfer is offline. Quit drains preparation, not the network.
@@ -660,7 +774,7 @@ impl Shared {
                 let result = job
                     .body
                     .take()
-                    .map(|body| vault.prepare(&job.id, body, job.epoch, &s))
+                    .map(|body| vault.prepare(&job.id, body, &job.cancelled))
                     .transpose();
                 let mut m = s.model.lock().unwrap();
                 m.preparing -= 1;
@@ -670,11 +784,10 @@ impl Shared {
                         let _ = ready.send((job, ticket));
                     }
                     Err(e) => {
-                        m.pending -= 1;
-                        m.buffered -= job.bytes;
+                        m.finish_job(&job.cancelled, job.bytes);
                         drop(m);
-                        if !s.stop.load(SeqCst) {
-                            s.message(format!("未完成 · {e}"), true);
+                        if !s.stop.load(SeqCst) && !job.cancelled.load(SeqCst) {
+                            s.message(format!("未完成 · {e}"), Notice::Message);
                         }
                     }
                 }
@@ -688,8 +801,10 @@ impl Shared {
                     break;
                 }
                 let bytes = job.bytes;
-                let epoch = job.epoch;
-                let result = if let Some(t) = &ticket {
+                let cancelled = job.cancelled.clone();
+                let result = if cancelled.load(SeqCst) {
+                    Err(err("已取消"))
+                } else if let Some(t) = &ticket {
                     vault
                         .load(t)
                         .and_then(|plan| s.send_stream(&keys, &job, Some(t), plan))
@@ -702,27 +817,16 @@ impl Shared {
                 if let Some(t) = &ticket {
                     vault.remove(t)
                 }
-                {
-                    let mut m = s.model.lock().unwrap();
-                    m.pending -= 1;
-                    m.buffered -= bytes;
-                }
-                if epoch != s.epoch.load(SeqCst) {
-                    s.message("已取消".into(), false)
+                s.model.lock().unwrap().finish_job(&cancelled, bytes);
+                if cancelled.load(SeqCst) {
+                    (s.notify)();
                 } else {
                     match result {
-                        Ok(name) => s.message(
-                            format!(
-                                "{} {name}",
-                                if ticket.is_none() {
-                                    "已配对"
-                                } else {
-                                    "已送达"
-                                }
-                            ),
-                            true,
-                        ),
-                        Err(e) => s.message(format!("未完成 · {e}"), true),
+                        Ok(name) if ticket.is_some() => {
+                            s.message(format!("已送达 {name}"), Notice::Sent)
+                        }
+                        Ok(name) => s.message(format!("已配对 {name}"), Notice::Message),
+                        Err(e) => s.message(format!("未完成 · {e}"), Notice::Message),
                     }
                 }
             }
@@ -731,7 +835,7 @@ impl Shared {
     fn track<T>(
         &self,
         tcp: TcpStream,
-        outgoing: bool,
+        outgoing: Option<String>,
         op: impl FnOnce(TcpStream) -> io::Result<T>,
     ) -> io::Result<T> {
         let n = self.serial.fetch_add(1, SeqCst);
@@ -795,10 +899,11 @@ impl Shared {
         let (tx, rx) = mpsc::sync_channel(1);
         {
             let mut m = self.model.lock().unwrap();
-            if !m.open || m.pair.is_some() {
+            if self.stop.load(SeqCst) || !m.open || m.pair.is_some() {
                 return Err(err("请在两端打开快传面板"));
             }
             m.pair = Some(Pair {
+                pin: session.pin.clone(),
                 token,
                 prompt: format!("{} · {}", name, session.code),
                 tx,
@@ -822,45 +927,11 @@ impl Shared {
             Ok(())
         })
     }
-    fn progress(
-        &self,
-        epoch: Option<usize>,
-        prefix: &str,
-        name: &str,
-        n: u64,
-        total: u64,
-        rate: f64,
-    ) -> io::Result<()> {
-        if self.stop.load(SeqCst) || epoch.is_some_and(|v| v != self.epoch.load(SeqCst)) {
-            return Err(err("已取消"));
-        }
-        let mut m = self.model.lock().unwrap();
-        m.progress = if total == 0 {
-            -1
-        } else {
-            ((n as u128 * 100) / total as u128) as i32
-        };
-        m.detail = if rate > 0.0 {
-            format!(
-                "{}%  ·  {:.1} MB/s  ·  {:.1} MB",
-                m.progress,
-                rate,
-                total as f64 / 1e6
-            )
-        } else {
-            format!("{}%  ·  {:.1} MB", m.progress, total as f64 / 1e6)
-        };
-        m.waiting = false;
-        m.status = format!("{prefix} · {name}");
-        drop(m);
-        (self.notify)();
-        Ok(())
-    }
     fn outgoing(&self, keys: &Identity, mut job: Job) -> io::Result<String> {
         if let Some(body) = job.body.take() {
             return self.send_stream(keys, &job, None, Plan::prepare(body, || Ok(()))?);
         }
-        if job.epoch != self.epoch.load(SeqCst) {
+        if job.cancelled.load(SeqCst) {
             return Err(err("已取消"));
         }
         let tcp = job
@@ -870,10 +941,10 @@ impl Shared {
             .take(6)
             .find_map(|a| TcpStream::connect_timeout(a, Duration::from_secs(2)).ok())
             .ok_or_else(|| err("连接失败，请检查局域网权限和防火墙"))?;
-        self.track(tcp, true, |tcp| {
+        self.track(tcp, Some(job.id.clone()), |tcp| {
             let socket = tcp.try_clone()?;
             let mut session = keys.connect(tcp, true)?;
-            if session.pin != job.id || job.epoch != self.epoch.load(SeqCst) {
+            if session.pin != job.id || job.cancelled.load(SeqCst) {
                 return Err(err("身份变化或任务已取消"));
             }
             let w = &mut *session.wire;
@@ -891,7 +962,7 @@ impl Shared {
         })
     }
     fn incoming(&self, keys: &Identity, tcp: TcpStream) -> io::Result<()> {
-        self.track(tcp, false, |tcp| {
+        self.track(tcp, None, |tcp| {
             let socket = tcp.try_clone()?;
             let mut session = keys.connect(tcp, false)?;
             socket.set_read_timeout(Some(Duration::from_secs(15)))?;
@@ -906,7 +977,7 @@ impl Shared {
                     name.clone(),
                     (op[0] == b'Q').then_some((keys, &socket)),
                 )?;
-                self.message(format!("已配对 {name}"), true);
+                self.message(format!("已配对 {name}"), Notice::Message);
                 return Ok(());
             }
             if !matches!(op[0], b'R' | b'r' | b'X') {
@@ -914,34 +985,6 @@ impl Shared {
             }
             self.receive_stream(session, op[0], socket)
         })
-    }
-    fn deliver(&self, name: &str, w: &mut impl InboxStream) -> io::Result<()> {
-        let result = Pump::new(&mut |file, n, total, rate| {
-            self.progress(None, &format!("来自 {name}"), file, n, total, rate)
-        })
-        .receive(w, &self.inbox);
-        let receipt = result?;
-        let msg = if let Some(text) = receipt.text {
-            let mut m = self.model.lock().unwrap();
-            if m.texts.len() + m.accepting >= 16 {
-                drop(m);
-                self.message("请先复制收到的文本，收件箱已满".into(), true);
-                return Err(err("文本队列已满"));
-            }
-            m.accepting += 1;
-            drop(m);
-            let saved = w.accept_text(&text);
-            let mut m = self.model.lock().unwrap();
-            m.accepting -= 1;
-            m.texts.push_back((saved?, text));
-            format!("收到 {name} 的文本，打开快传复制")
-        } else if receipt.items == 1 {
-            format!("已收到 · {}", receipt.first)
-        } else {
-            format!("已收到 {} 个项目 · {name}", receipt.items)
-        };
-        self.message(msg, true);
-        Ok(())
     }
 }
 fn ack(r: &mut dyn Read) -> io::Result<()> {

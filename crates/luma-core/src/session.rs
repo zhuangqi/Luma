@@ -123,6 +123,15 @@ impl Session {
     pub fn can_redo(&self) -> bool {
         !self.redo.is_empty()
     }
+    /// During a move, both hosts translate the preview as a whole. The
+    /// underlying points (including redo history) change once on release.
+    pub fn preview_offset(&self) -> Point {
+        if let Gesture::Move(_, old) = self.gesture {
+            Point::new(self.area.x - old.x, self.area.y - old.y)
+        } else {
+            Point::default()
+        }
+    }
     /// Width in the physical pixels used by both the preview and the exported PNG.
     pub fn stroke_width_px(&self) -> f64 {
         self.width * self.scale
@@ -218,14 +227,6 @@ impl Session {
                 let y = (old.y + p.y - origin.y)
                     .round()
                     .clamp(0., self.bounds.h - old.h);
-                let dx = x - self.area.x;
-                let dy = y - self.area.y;
-                for stroke in self.strokes.iter_mut().chain(self.redo.iter_mut()) {
-                    for pt in &mut stroke.points {
-                        pt.x += dx;
-                        pt.y += dy;
-                    }
-                }
                 self.area.x = x;
                 self.area.y = y;
             }
@@ -274,6 +275,16 @@ impl Session {
                 self.strokes.clear();
                 self.redo.clear();
                 self.mode = Mode::Rectangle;
+            }
+        } else if matches!(self.gesture, Gesture::Move(..)) {
+            let delta = self.preview_offset();
+            if delta != Point::default() {
+                for stroke in self.strokes.iter_mut().chain(&mut self.redo) {
+                    for pt in &mut stroke.points {
+                        pt.x += delta.x;
+                        pt.y += delta.y;
+                    }
+                }
             }
         } else if matches!(self.gesture, Gesture::Rectangle) {
             let pts = &self.strokes.last().unwrap().points;
@@ -385,6 +396,28 @@ mod tests {
         s.down(p(2000., 1400.));
         s.up(p(20., 20.));
         assert_eq!(s.strokes.len(), 1);
+    }
+    #[test]
+    fn move_previews_are_constant_offsets_and_commit_once() {
+        let mut s = selected();
+        s.down(p(200., 200.));
+        s.up(p(300., 300.));
+        s.mode = Mode::Pen;
+        s.down(p(240., 210.));
+        s.up(p(260., 260.));
+        s.undo();
+        s.mode = Mode::Select;
+        s.down(p(320., 230.));
+        for i in 1..=1000 {
+            s.drag(p(320. + i as f64, -200.));
+            assert_eq!(s.preview_offset(), p(i as f64, -100.));
+            assert_eq!(s.strokes[0].points[0], p(200., 200.));
+        }
+        s.up(p(370., 290.));
+        assert_eq!(s.preview_offset(), Point::default());
+        assert_eq!(s.strokes[0].points[0], p(250., 260.));
+        s.redo();
+        assert_eq!(s.strokes[1].points[0], p(290., 270.));
     }
     #[test]
     fn invalid_reselection_is_safe() {

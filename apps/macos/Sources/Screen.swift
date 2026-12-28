@@ -56,7 +56,13 @@ func lumaMenuIcon(in resources: URL? = Bundle.main.resourceURL) -> NSImage? {
   return image
 }
 
-@MainActor final class Toast {
+@MainActor final class Toast: NSObject {
+  private var action: (() -> Void)?
+  @objc private func clicked() {
+    let run = action
+    hide()
+    run?()
+  }
   private var panel: NSPanel?
   private var dismiss: DispatchWorkItem?
   func hide() {
@@ -64,10 +70,12 @@ func lumaMenuIcon(in resources: URL? = Bundle.main.resourceURL) -> NSImage? {
     dismiss = nil
     panel?.orderOut(nil)
     panel = nil
+    action = nil
   }
-  func show(_ text: String, screen: NSScreen?) {
+  func show(_ text: String, screen: NSScreen?, action: (() -> Void)? = nil) {
     hide()
     guard let screen = screen ?? NSScreen.main else { return }
+    self.action = action
     let label = NSTextField(labelWithString: text)
     label.font = .systemFont(ofSize: 13, weight: .medium)
     label.textColor = .white
@@ -82,7 +90,7 @@ func lumaMenuIcon(in resources: URL? = Bundle.main.resourceURL) -> NSImage? {
     p.isReleasedWhenClosed = false
     p.backgroundColor = .clear
     p.hasShadow = true
-    p.ignoresMouseEvents = true
+    p.ignoresMouseEvents = action == nil
     p.isOpaque = false
     p.hidesOnDeactivate = false
     p.level = .statusBar
@@ -93,11 +101,18 @@ func lumaMenuIcon(in resources: URL? = Bundle.main.resourceURL) -> NSImage? {
     base.layer?.cornerRadius = 13
     label.setFrameOrigin(.init(x: 23, y: round((rect.height - label.frame.height) / 2)))
     base.addSubview(label)
+    if action != nil {
+      let button = NSButton(title: "", target: self, action: #selector(clicked))
+      button.setAccessibilityLabel(text)
+      button.frame = base.bounds
+      button.isTransparent = true
+      base.addSubview(button)
+    }
     p.contentView = base
     p.orderFrontRegardless()
     panel = p
     let op = DispatchWorkItem { [weak self] in self?.hide() }
     dismiss = op
-    DispatchQueue.main.asyncAfter(deadline: .now() + 1.55, execute: op)
+    DispatchQueue.main.asyncAfter(deadline: .now() + (action == nil ? 1.55 : 4), execute: op)
   }
 }

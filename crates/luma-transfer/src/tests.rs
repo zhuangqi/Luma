@@ -17,7 +17,6 @@ fn core(path: &Path, name: &str) -> Arc<Shared> {
         notify: Box::new(|| {}),
         stop: AtomicBool::new(false),
         disabled: AtomicBool::new(false),
-        epoch: AtomicUsize::new(0),
         serial: AtomicUsize::new(1),
         pair_slot: Mutex::new(()),
     })
@@ -40,22 +39,24 @@ fn exchange(
     };
     thread::scope(|s| {
         let remote = s.spawn(|| b.incoming(kb, socket.accept().unwrap().0));
+        let cancelled = a.model.lock().unwrap().send_flag(&pin);
         let mut job = Job {
+            cancelled: cancelled.clone(),
             id: pin,
             body,
             peer,
-            epoch: 0,
             bytes: 0,
         };
         let result = if let Some(body) = job.body.take() {
             let v = a.vault.get().unwrap();
-            let t = v.prepare(&job.id, body, job.epoch, a).unwrap();
+            let t = v.prepare(&job.id, body, &job.cancelled).unwrap();
             let result = a.send_stream(ka, &job, Some(&t), v.load(&t).unwrap());
             v.remove(&t);
             result
         } else {
             a.outgoing(ka, job)
         };
+        a.model.lock().unwrap().finish_job(&cancelled, 0);
         (result, remote.join().unwrap())
     })
 }
@@ -170,9 +171,12 @@ fn directories_collision_and_bad_digest() {
     Pump::new(&mut report)
         .send(&mut data, Payload::Paths(vec![root]))
         .unwrap();
-    Pump::new(&mut report)
+    let receipt = Pump::new(&mut report)
         .receive(&mut &data[..], dir.path())
         .unwrap();
+    assert_eq!(receipt.items, 3);
+    assert_eq!(receipt.single_item().as_deref(), Some("📁 (1)"));
+    assert_eq!(receipt.message("Mac"), "已收到 · 📁 (1)");
     assert!(dir.path().join("📁 (1)/empty").is_dir());
     assert_eq!(fs::read(dir.path().join("📁 (1)/a.txt")).unwrap(), b"hello");
     let mut image = vec![];
@@ -199,6 +203,48 @@ fn directories_collision_and_bad_digest() {
         fs::read(dir.path().join("Luma (1).png")).unwrap(),
         vec![17; 4096]
     );
+}
+
+#[test]
+fn text_resume_matches_the_original_frame_at_every_offset() {
+    let text = "你好\nMac ⇄ PC 👋";
+    let mut original = vec![];
+    for frame in [br#""Text""#.as_slice(), text.as_bytes(), br#""Done""#] {
+        write_frame(&mut original, frame).unwrap();
+    }
+    let plan = Plan::prepare(Payload::Text(text.into()), || Ok(())).unwrap();
+    let mut report = |_: &str, _, _, _| Ok(());
+    let mut pump = Pump::new(&mut report);
+    for offset in 0..=original.len() {
+        let mut part = vec![];
+        pump.send_from(&mut part, &plan, offset as u64).unwrap();
+        assert_eq!(part, &original[offset..]);
+    }
+    assert!(pump
+        .send_from(&mut io::sink(), &plan, original.len() as u64 + 1)
+        .is_err());
+}
+#[test]
+fn receipt_counts_top_level_items_and_reads_old_checkpoints() {
+    let src = tempdir().unwrap();
+    let dst = tempdir().unwrap();
+    let folder = src.path().join("folder");
+    let file = src.path().join("file");
+    fs::create_dir(&folder).unwrap();
+    fs::write(folder.join("child"), b"child").unwrap();
+    fs::write(&file, b"file").unwrap();
+    let mut data = Vec::new();
+    let mut report = |_: &str, _, _, _| Ok(());
+    let mut pump = Pump::new(&mut report);
+    pump.send(&mut data, Payload::Paths(vec![folder, file]))
+        .unwrap();
+    let receipt = pump.receive(&mut &data[..], dst.path()).unwrap();
+    assert_eq!(receipt.items, 3);
+    assert_eq!(receipt.single_item(), None);
+    assert_eq!(receipt.message("PC"), "已收到 2 个项目 · PC");
+    let old: Receipt = serde_json::from_str(r#"{"first":"folder","items":3,"text":null}"#).unwrap();
+    assert_eq!(old.single_item(), None);
+    assert_eq!(old.message("PC"), "已收到来自 PC 的文件");
 }
 #[test]
 fn hostile_names_and_lengths() {
@@ -282,7 +328,7 @@ fn discover_pair_queue_and_disconnect() {
     // Hold an image conversion open. Text must bypass it, and cancelling the
     // active job must invalidate any buffered files without closing the inbox.
     static ENCODING: AtomicBool = AtomicBool::new(false);
-    a.send(Payload::Bitmap(vec![1], |_| {
+    a.send(Payload::bitmap(vec![1], |_| {
         ENCODING.store(true, SeqCst);
         for _ in 0..500 {
             if !ENCODING.load(SeqCst) {
@@ -308,17 +354,58 @@ fn discover_pair_queue_and_disconnect() {
 
 // Terminate a real TLS connection at a deliberately unaligned byte boundary,
 // then move the sender to a new address as a fresh mDNS resolution would.
-fn proxy(client: TcpStream, server: TcpStream, limit: u64) -> u64 {
-    for s in [&client, &server] {
-        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-        s.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
-    }
+fn proxy(client: TcpStream, server: TcpStream, interruption: Option<(u64, &Shared)>) -> u64 {
+    let limit = interruption.map_or(u64::MAX, |(at, _)| at);
+    let idle = Duration::from_secs(10);
+    client.set_read_timeout(Some(idle)).unwrap();
+    client.set_write_timeout(Some(idle)).unwrap();
+    server.set_write_timeout(Some(idle)).unwrap();
+    // A cross-thread shutdown need not wake a pending WinSock read. Once we
+    // cut the data stream, release the reverse relay promptly instead of
+    // spending almost the entire test lease waiting for a socket timeout.
+    server
+        .set_read_timeout(Some(Duration::from_millis(100)))
+        .unwrap();
+    let cut = AtomicBool::new(false);
     thread::scope(|pool| {
         pool.spawn(|| {
-            let _ = io::copy(&mut &server, &mut &client);
+            let mut buf = [0; 8192];
+            let mut last = Instant::now();
+            while !cut.load(SeqCst) && last.elapsed() < idle {
+                match (&server).read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if (&client).write_all(&buf[..n]).is_err() {
+                            break;
+                        }
+                        last = Instant::now();
+                    }
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::TimedOut
+                                | io::ErrorKind::WouldBlock
+                                | io::ErrorKind::Interrupted
+                        ) => {}
+                    Err(_) => break,
+                }
+            }
             let _ = client.shutdown(Shutdown::Both);
         });
         let bytes = io::copy(&mut (&client).take(limit), &mut &server).unwrap_or_default();
+        if let Some((at, receiver)) = interruption {
+            if bytes == at {
+                // A full shutdown can reset the connection with unread ACKs
+                // and discard data still in the socket buffer. Send EOF at the
+                // chosen byte boundary and relay ACKs until the reader sees it.
+                server.shutdown(Shutdown::Write).unwrap();
+                let start = Instant::now();
+                while !receiver.model.lock().unwrap().waiting && start.elapsed() < idle {
+                    thread::sleep(Duration::from_millis(3));
+                }
+            }
+        }
+        cut.store(true, SeqCst);
         let _ = server.shutdown(Shutdown::Both);
         let _ = client.shutdown(Shutdown::Both);
         bytes
@@ -377,7 +464,7 @@ fn resume_twice_after_endpoint_change() {
     let job = Job {
         id: kb.id(),
         peer: peer.clone(),
-        epoch: 0,
+        cancelled: a.model.lock().unwrap().send_flag(&kb.id()),
         bytes: 0,
         body: Some(Payload::Paths(vec![left.path().join("first.txt"), folder])),
     };
@@ -391,7 +478,7 @@ fn resume_twice_after_endpoint_change() {
             let wire = accept(&end);
             let (receiver, keys) = (&b, &kb);
             incoming.push(pool.spawn(move || receiver.incoming(keys, wire)));
-            assert_eq!(proxy(client, server, cut), cut);
+            assert_eq!(proxy(client, server, Some((cut, &b))), cut);
             drop(access);
             for _ in 0..500 {
                 if a.model.lock().unwrap().waiting && b.model.lock().unwrap().waiting {
@@ -411,7 +498,7 @@ fn resume_twice_after_endpoint_change() {
         let client = accept(&access);
         let server = TcpStream::connect(addr).unwrap();
         let wire = accept(&end);
-        let relay = pool.spawn(|| proxy(client, server, u64::MAX));
+        let relay = pool.spawn(|| proxy(client, server, None));
         b.incoming(&kb, wire).unwrap();
         sending.join().unwrap().unwrap();
         for handler in incoming {
@@ -557,7 +644,7 @@ fn cancelled_retry_wakes_and_sends_nothing() {
             service: String::new(),
             pair_ready: true,
         },
-        epoch: 0,
+        cancelled: a.model.lock().unwrap().send_flag(&kb.id()),
         bytes: 1,
         body: Some(Payload::Image(vec![1])),
     };
@@ -613,7 +700,7 @@ fn changed_source_does_not_release_digest() {
 }
 
 #[test]
-fn receiver_can_discard_a_paused_file() {
+fn either_side_can_discard_a_paused_file() {
     let dir = tempdir().unwrap();
     let b = core(dir.path(), "Mac");
     let ka = Identity::generate().unwrap();
@@ -631,31 +718,40 @@ fn receiver_can_discard_a_paused_file() {
     };
     let port = listener();
     let addr = port.local_addr().unwrap();
-    let id = [11; 16];
-    thread::scope(|pool| {
-        let receive = pool.spawn(|| b.incoming(&kb, accept(&port)));
-        let mut link = request(addr, &ka, b'R', id);
-        assert_eq!(response(&mut link), 0);
-        write_frame(&mut *link.wire, br#"{"File":["unfinished.png",1000000]}"#).unwrap();
-        link.wire.write_all(&[42; 2048]).unwrap();
-        link.wire.flush().unwrap();
-        drop(link);
-        for _ in 0..500 {
-            if hub.view().waiting {
-                break;
+    for (id, remote) in [([11; 16], false), ([12; 16], true)] {
+        thread::scope(|pool| {
+            let receive = pool.spawn(|| b.incoming(&kb, accept(&port)));
+            let mut link = request(addr, &ka, b'R', id);
+            assert_eq!(response(&mut link), 0);
+            write_frame(&mut *link.wire, br#"{"File":["unfinished.png",1000000]}"#).unwrap();
+            link.wire.write_all(&[42; 2048]).unwrap();
+            link.wire.flush().unwrap();
+            drop(link);
+            for _ in 0..500 {
+                if hub.view().waiting {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(5));
             }
-            thread::sleep(Duration::from_millis(5));
-        }
-        assert!(hub.view().waiting);
-        assert_eq!(fs::read_dir(&b.inbox).unwrap().count(), 1);
-        hub.cancel();
-        assert!(receive.join().unwrap().is_err());
-        assert_eq!(fs::read_dir(&b.inbox).unwrap().count(), 0);
-        let again = pool.spawn(|| b.incoming(&kb, accept(&port)));
-        let mut link = request(addr, &ka, b'r', id);
-        assert_eq!(response(&mut link), u64::MAX - 1);
-        again.join().unwrap().unwrap();
-    })
+            assert!(hub.view().waiting);
+            assert_eq!(fs::read_dir(&b.inbox).unwrap().count(), 1);
+            if remote {
+                let cancel = pool.spawn(|| b.incoming(&kb, accept(&port)));
+                resume::send_cancel(&ka, &kb.id(), addr, id).unwrap();
+                cancel.join().unwrap().unwrap();
+            } else {
+                hub.cancel();
+            }
+            assert!(receive.join().unwrap().is_err());
+            assert!(!hub.view().waiting);
+            assert_eq!(hub.view().progress, -1);
+            assert_eq!(fs::read_dir(&b.inbox).unwrap().count(), 0);
+            let again = pool.spawn(|| b.incoming(&kb, accept(&port)));
+            let mut link = request(addr, &ka, b'r', id);
+            assert_eq!(response(&mut link), u64::MAX - 1);
+            again.join().unwrap().unwrap();
+        });
+    }
 }
 
 #[test]
@@ -689,7 +785,7 @@ fn resumes_same_address_without_discovery_notification() {
             service: String::new(),
             pair_ready: true,
         },
-        epoch: 0,
+        cancelled: a.model.lock().unwrap().send_flag(&kb.id()),
         bytes: bytes.len(),
         body: Some(Payload::Image(bytes.clone())),
     };
@@ -698,7 +794,7 @@ fn resumes_same_address_without_discovery_notification() {
         let receiving = pool.spawn(|| b.incoming(&kb, accept(&end)));
         let first = accept(&access);
         let other = TcpStream::connect(end.local_addr().unwrap()).unwrap();
-        assert_eq!(proxy(first, other, 1_500_000), 1_500_000);
+        assert_eq!(proxy(first, other, Some((1_500_000, &b))), 1_500_000);
         // First automatic retry fails as well. No discovery or network change
         // signal is delivered to the sender throughout this test.
         let retry = accept(&access);
@@ -707,7 +803,7 @@ fn resumes_same_address_without_discovery_notification() {
         drop(retry);
         let restored = accept(&access);
         let server = TcpStream::connect(end.local_addr().unwrap()).unwrap();
-        let relay = pool.spawn(|| proxy(restored, server, u64::MAX));
+        let relay = pool.spawn(|| proxy(restored, server, None));
         b.incoming(&kb, accept(&end)).unwrap();
         sending.join().unwrap().unwrap();
         receiving.join().unwrap().unwrap();
@@ -716,6 +812,7 @@ fn resumes_same_address_without_discovery_notification() {
     assert_eq!(fs::read(b.inbox.join("Luma.png")).unwrap(), bytes);
 }
 
+mod isolation;
 mod persistence;
 
 #[test]
@@ -752,8 +849,8 @@ fn simultaneous_pairing_shows_one_shared_code() {
                 }
             }
             if Instant::now() >= deadline {
-                a.disconnect(true);
-                b.disconnect(true);
+                a.disconnect(Scope::All);
+                b.disconnect(Scope::All);
                 panic!("crossed pairing requests did not converge");
             }
             thread::sleep(Duration::from_millis(1));
