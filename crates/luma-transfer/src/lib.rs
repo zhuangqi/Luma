@@ -57,6 +57,7 @@ struct Endpoint {
     name: String,
     addrs: Vec<SocketAddr>,
     service: String,
+    pair_ready: bool,
 }
 #[derive(Clone, Serialize)]
 pub struct Peer {
@@ -121,6 +122,7 @@ struct Shared {
     disabled: AtomicBool,
     epoch: AtomicUsize,
     serial: AtomicUsize,
+    pair_slot: Mutex<()>,
 }
 struct Job {
     id: String,
@@ -154,6 +156,7 @@ impl Hub {
             disabled: AtomicBool::new(false),
             epoch: AtomicUsize::new(0),
             serial: AtomicUsize::new(1),
+            pair_slot: Mutex::new(()),
         });
         let core = shared.clone();
         thread::spawn(move || {
@@ -520,7 +523,7 @@ impl Shared {
             &format!("luma-{short}.local."),
             "",
             port,
-            &[("id", id.as_str()), ("name", name.as_str())][..],
+            &[("id", id.as_str()), ("name", name.as_str()), ("pair", "2")][..],
         )
         .map_err(io::Error::other)?
         .enable_addr_auto();
@@ -579,6 +582,7 @@ impl Shared {
                                 name: clean(info.get_property_val_str("name").unwrap_or("Luma")),
                                 addrs,
                                 service: info.get_fullname().into(),
+                                pair_ready: info.get_property_val_str("pair") == Some("2"),
                             },
                         );
                         if m.status == "等待附近设备…" {
@@ -639,6 +643,7 @@ impl Shared {
                     name: String::new(),
                     addrs: vec![],
                     service: String::new(),
+                    pair_ready: true,
                 },
                 body: None,
                 epoch: 0,
@@ -744,7 +749,48 @@ impl Shared {
         self.changed.notify_all();
         result
     }
-    fn pairing(&self, session: &mut Session, name: String) -> io::Result<()> {
+    fn pairing(
+        &self,
+        session: &mut Session,
+        name: String,
+        ordered: Option<(&Identity, &TcpStream)>,
+    ) -> io::Result<()> {
+        // Reserve the two prompts in the same device order on both connections.
+        // The first device selects one stream. The second waits for that choice
+        // before competing for its own slot. Ready is never user consent.
+        let wait_ready = |wire: &mut dyn Read| -> io::Result<()> {
+            let mut response = [0];
+            wire.read_exact(&mut response)
+                .map_err(|_| err("配对请求已结束"))?;
+            if response != *b"Y" {
+                return Err(err("对方未准备好配对"));
+            }
+            Ok(())
+        };
+        let mut first = false;
+        if let Some((keys, socket)) = ordered {
+            socket.set_read_timeout(Some(Duration::from_secs(10)))?;
+            let local = keys.id();
+            if local == session.pin {
+                return Err(err("请勿与本机配对"));
+            }
+            first = local < session.pin;
+            if !first {
+                wait_ready(&mut *session.wire)?;
+            }
+        }
+        let _slot = self.pair_slot.try_lock().map_err(|_| err("已有配对请求"))?;
+        if !self.model.lock().unwrap().open {
+            return Err(err("请在两端打开快传面板"));
+        }
+        if let Some((_, socket)) = ordered {
+            session.wire.write_all(b"Y")?;
+            session.wire.flush()?;
+            if first {
+                wait_ready(&mut *session.wire)?;
+            }
+            socket.set_read_timeout(Some(Duration::from_secs(75)))?;
+        }
         let token = self.serial.fetch_add(1, SeqCst);
         let (tx, rx) = mpsc::sync_channel(1);
         {
@@ -825,16 +871,22 @@ impl Shared {
             .find_map(|a| TcpStream::connect_timeout(a, Duration::from_secs(2)).ok())
             .ok_or_else(|| err("连接失败，请检查局域网权限和防火墙"))?;
         self.track(tcp, true, |tcp| {
+            let socket = tcp.try_clone()?;
             let mut session = keys.connect(tcp, true)?;
             if session.pin != job.id || job.epoch != self.epoch.load(SeqCst) {
                 return Err(err("身份变化或任务已取消"));
             }
             let w = &mut *session.wire;
-            w.write_all(b"P")?;
+            // Older peers only understand the original P request.
+            w.write_all(if job.peer.pair_ready { b"Q" } else { b"P" })?;
             let local = self.model.lock().unwrap().local.clone();
             write_frame(w, local.as_bytes())?;
             w.flush()?;
-            self.pairing(&mut session, job.peer.name.clone())?;
+            self.pairing(
+                &mut session,
+                job.peer.name.clone(),
+                job.peer.pair_ready.then_some((keys, &socket)),
+            )?;
             Ok(job.peer.name)
         })
     }
@@ -846,10 +898,14 @@ impl Shared {
             let w = &mut *session.wire;
             let mut op = [0];
             w.read_exact(&mut op)?;
-            if &op == b"P" {
+            if matches!(op[0], b'P' | b'Q') {
                 socket.set_read_timeout(Some(Duration::from_secs(75)))?;
                 let name = clean(&String::from_utf8_lossy(&read_frame(w, 256)?));
-                self.pairing(&mut session, name.clone())?;
+                self.pairing(
+                    &mut session,
+                    name.clone(),
+                    (op[0] == b'Q').then_some((keys, &socket)),
+                )?;
                 self.message(format!("已配对 {name}"), true);
                 return Ok(());
             }

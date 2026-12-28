@@ -19,6 +19,7 @@ fn core(path: &Path, name: &str) -> Arc<Shared> {
         disabled: AtomicBool::new(false),
         epoch: AtomicUsize::new(0),
         serial: AtomicUsize::new(1),
+        pair_slot: Mutex::new(()),
     })
 }
 fn exchange(
@@ -28,12 +29,14 @@ fn exchange(
     kb: &Identity,
     pin: String,
     body: Option<Payload>,
+    pair_ready: bool,
 ) -> (io::Result<String>, io::Result<()>) {
     let socket = TcpListener::bind("127.0.0.1:0").unwrap();
     let peer = Endpoint {
         addrs: vec![socket.local_addr().unwrap()],
         name: "Mac".into(),
         service: String::new(),
+        pair_ready,
     };
     thread::scope(|s| {
         let remote = s.spawn(|| b.incoming(kb, socket.accept().unwrap().0));
@@ -85,13 +88,21 @@ fn mutual_tls_pair_deliver_revoke() {
             }
             panic!("pairing timeout")
         });
-        let (sent, received) = exchange(&a, &b, &ka, &kb, kb.id(), None);
+        let (sent, received) = exchange(&a, &b, &ka, &kb, kb.id(), None, false);
         sent.unwrap();
         received.unwrap();
         check.join().unwrap();
     });
     let text = "你好 👋\nMac ⇄ PC";
-    let (sent, received) = exchange(&a, &b, &ka, &kb, kb.id(), Some(Payload::Text(text.into())));
+    let (sent, received) = exchange(
+        &a,
+        &b,
+        &ka,
+        &kb,
+        kb.id(),
+        Some(Payload::Text(text.into())),
+        true,
+    );
     sent.unwrap();
     received.unwrap();
     assert_eq!(b.model.lock().unwrap().texts[0].1, text);
@@ -105,7 +116,15 @@ fn mutual_tls_pair_deliver_revoke() {
         + 7;
     fs::File::create(&file).unwrap().set_len(size).unwrap();
     let now = Instant::now();
-    let (sent, received) = exchange(&b, &a, &kb, &ka, ka.id(), Some(Payload::Paths(vec![file])));
+    let (sent, received) = exchange(
+        &b,
+        &a,
+        &kb,
+        &ka,
+        ka.id(),
+        Some(Payload::Paths(vec![file])),
+        true,
+    );
     sent.unwrap();
     received.unwrap();
     assert_eq!(fs::metadata(a.inbox.join("测试.bin")).unwrap().len(), size);
@@ -126,8 +145,15 @@ fn mutual_tls_pair_deliver_revoke() {
         .known
         .insert(ka.id(), "wrong".into());
     for pin in [kb.id(), ka.id()] {
-        let (sent, received) =
-            exchange(&a, &b, &ka, &kb, pin, Some(Payload::Text("private".into())));
+        let (sent, received) = exchange(
+            &a,
+            &b,
+            &ka,
+            &kb,
+            pin,
+            Some(Payload::Text("private".into())),
+            true,
+        );
         assert!(sent.is_err() && received.is_err());
     }
     assert_eq!(b.model.lock().unwrap().texts.len(), 1);
@@ -230,6 +256,7 @@ fn discover_pair_queue_and_disconnect() {
     wait(&|| a.view().peers.len() == 1 && b.view().peers.len() == 1);
     assert!(a.send(Payload::Text("not trusted".into())).is_err());
     let peer = a.view().peers[0].id.clone();
+    assert!(a.shared.model.lock().unwrap().peers[&peer].pair_ready);
     a.pair(&peer).unwrap();
     wait(&|| a.view().token != 0 && b.view().token != 0);
     a.confirm(a.view().token, true);
@@ -344,6 +371,7 @@ fn resume_twice_after_endpoint_change() {
     let peer = Endpoint {
         name: "Mac".into(),
         service: String::new(),
+        pair_ready: true,
         addrs: vec![front.local_addr().unwrap()],
     };
     let job = Job {
@@ -527,6 +555,7 @@ fn cancelled_retry_wakes_and_sends_nothing() {
             name: "Mac".into(),
             addrs: vec![addr],
             service: String::new(),
+            pair_ready: true,
         },
         epoch: 0,
         bytes: 1,
@@ -554,6 +583,7 @@ fn cancelled_retry_wakes_and_sends_nothing() {
                 name: "Mac".into(),
                 addrs: vec![port.local_addr().unwrap()],
                 service: String::new(),
+                pair_ready: true,
             },
         );
         a.changed.notify_all();
@@ -657,6 +687,7 @@ fn resumes_same_address_without_discovery_notification() {
             name: "Mac".into(),
             addrs: vec![access.local_addr().unwrap()],
             service: String::new(),
+            pair_ready: true,
         },
         epoch: 0,
         bytes: bytes.len(),
@@ -686,3 +717,57 @@ fn resumes_same_address_without_discovery_notification() {
 }
 
 mod persistence;
+
+#[test]
+fn simultaneous_pairing_shows_one_shared_code() {
+    let left = tempdir().unwrap();
+    let right = tempdir().unwrap();
+    let a = core(left.path(), "PC");
+    let b = core(right.path(), "Mac");
+    let ka = Identity::generate().unwrap();
+    let kb = Identity::generate().unwrap();
+    let start = std::sync::Barrier::new(2);
+    thread::scope(|s| {
+        let ab = s.spawn(|| {
+            start.wait();
+            exchange(&a, &b, &ka, &kb, kb.id(), None, true)
+        });
+        let ba = s.spawn(|| {
+            start.wait();
+            exchange(&b, &a, &kb, &ka, ka.id(), None, true)
+        });
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let matched = loop {
+            {
+                let x = a.model.lock().unwrap();
+                let y = b.model.lock().unwrap();
+                if let (Some(p), Some(q)) = (&x.pair, &y.pair) {
+                    let code = |p: &Pair| p.prompt.rsplit_once(" · ").unwrap().1.to_owned();
+                    let same = code(p) == code(q);
+                    if !same || ab.is_finished() || ba.is_finished() {
+                        p.tx.send(same).unwrap();
+                        q.tx.send(same).unwrap();
+                        break same;
+                    }
+                }
+            }
+            if Instant::now() >= deadline {
+                a.disconnect(true);
+                b.disconnect(true);
+                panic!("crossed pairing requests did not converge");
+            }
+            thread::sleep(Duration::from_millis(1));
+        };
+        assert!(matched, "two different pairing codes were displayed");
+        let results = [ab.join().unwrap(), ba.join().unwrap()];
+        assert_eq!(
+            results
+                .iter()
+                .filter(|(sent, received)| sent.is_ok() && received.is_ok())
+                .count(),
+            1
+        );
+    });
+    assert_eq!(a.model.lock().unwrap().trust.target, kb.id());
+    assert_eq!(b.model.lock().unwrap().trust.target, ka.id());
+}

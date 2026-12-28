@@ -208,6 +208,7 @@ fn one_restart(sender: bool, crash: bool) {
         peer: Endpoint {
             addrs: vec![front.local_addr().unwrap()],
             service: String::new(),
+            pair_ready: true,
             name: "Mac".into(),
         },
     };
@@ -305,6 +306,7 @@ fn exit_drains_pending_jobs_and_cancel_survives_restart() {
         Endpoint {
             name: "offline".into(),
             service: "offline".into(),
+            pair_ready: true,
             addrs: vec![],
         },
     );
@@ -502,6 +504,7 @@ fn many_small_files_and_zero_length_with_journal() {
         peer: Endpoint {
             name: String::new(),
             service: String::new(),
+            pair_ready: true,
             addrs: vec![port.local_addr().unwrap()],
         },
         body: None,
@@ -557,6 +560,7 @@ fn activated_job_does_not_start_over_on_a_reset_inbox() {
         peer: Endpoint {
             name: String::new(),
             service: String::new(),
+            pair_ready: true,
             addrs: vec![port.local_addr().unwrap()],
         },
         body: None,
