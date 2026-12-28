@@ -31,6 +31,14 @@ make transfer-test  # 本机回环测试发现、配对、断线、进程退出�
 
 ### Windows x64
 
+安装 Rust、MSVC 和 Windows SDK 后，在项目根目录的 PowerShell 中运行以下命令即可启动或重启当前工作区的 Luma。
+
+```powershell
+.\run.ps1
+```
+
+脚本先在 `target\restart` 编译，成功后才请求旧实例退出并更新 `target\release\Luma.exe`。运行 `.\run.ps1 -WhatIf` 可编译并预览重启操作，保留当前实例。
+
 在安装了 Windows SDK 的 Visual Studio 开发者 PowerShell 中运行以下命令。使用 MSVC 工具链时需有 `rc.exe`。
 
 ```powershell
