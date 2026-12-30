@@ -698,7 +698,7 @@ impl Settings {
                         canvas.rounded(r(x + 1, COLORS_ROW + 25, 18, 18), color, p(9));
                     }
                     if self.checked(CAPTURE_ON) {
-                        "截图后自动复制文件路径，按 Ctrl+V 粘贴"
+                        "独立终端粘贴路径，其他窗口粘贴图片"
                     } else {
                         "截图已关闭，可在「通用」中开启"
                     }

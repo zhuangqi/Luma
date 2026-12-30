@@ -147,6 +147,30 @@ private func convertedBitmap(_ input: Data) -> Data? {
   print("PASS  Background TIFF conversion · orientation · invalid data")
 }
 
+private func verifyWindowGeometry() throws {
+  let display = CGRect(x: -720, y: -40, width: 720, height: 460)
+  let rects = Screens.windowRects(
+    [
+      CGRect(x: -730, y: -60, width: 40, height: 120),
+      CGRect(x: -699.75, y: -19.25, width: 100.25, height: 80.25),
+      CGRect(x: -100, y: 350, width: 180, height: 100),
+      CGRect(x: 0, y: -20, width: 200, height: 20),
+      CGRect(x: -0.45, y: 0, width: 25, height: 30),
+    ], display: display, pixels: CGSize(width: 1440, height: 690))
+  try expect(
+    rects.map(\.rect) == [
+      CGRect(x: 0, y: 0, width: 60, height: 150),
+      CGRect(x: 41, y: 31, width: 200, height: 121),
+      CGRect(x: 1240, y: 585, width: 200, height: 105),
+    ], "clip to the display, round each edge, drop slivers and preserve front-to-back order")
+  let model = CanvasModel(fixture(1440, 690), size: display.size, windowRects: rects)
+  try expect(
+    model.windowPreview(at: CGPoint(x: 25, y: 40)) == CGRect(x: 0, y: 0, width: 30, height: 100),
+    "overlap picks the front window in view points")
+  try expect(model.snapshot() == nil, "a window preview is not a selection")
+  print("PASS  Window geometry · negative origin · mixed scales · clipped edges · overlap")
+}
+
 @MainActor private func verifyCore() throws {
   let model = CanvasModel(fixture(), size: CGSize(width: 720, height: 460))
   let h = model.raw
@@ -460,11 +484,28 @@ private func streamError(_ code: SCStreamError.Code) -> NSError {
   let board = NSPasteboard.withUniqueName()
   defer { board.releaseGlobally() }
   let url = out.appendingPathComponent("临时 测试.png")
+  let clipboardPNG = try pngData(for: fixture(32, 24))
+  var shotClipboard = ScreenshotClipboard(url: url, png: clipboardPNG)
+  try expect(shotClipboard.update(for: "example.editor", board: board), "copy screenshot")
+  try expect(board.data(forType: .png) == clipboardPNG, "original PNG bytes")
+  try expect(board.string(forType: .string) == nil, "no path outside terminals")
+  let imageChange = board.changeCount
+  try expect(shotClipboard.update(for: "other.app", board: board), "same format")
+  try expect(board.changeCount == imageChange, "avoid redundant writes")
+  try expect(shotClipboard.update(for: "com.apple.Terminal", board: board), "switch to terminal")
+  try expect(board.string(forType: .string) == url.path, "terminal gets absolute path")
+  try expect(board.data(forType: .png) == nil, "no image in terminal")
+  try expect(shotClipboard.update(for: nil, board: board), "unknown app gets image")
+  try expect(board.data(forType: .png) == clipboardPNG, "switch back to image")
+  try expect(board.string(forType: .string) == nil, "path removed")
+  try expect(board.string(forType: .fileURL) == nil, "screenshot is not a file drop")
   try expect(Library.copyPath(url, to: board), "copy")
+  try expect(board.data(forType: .png) == nil, "copy path explicitly removes image")
   try expect(board.string(forType: .string) == url.path, "absolute plain text with spaces")
   try expect(board.string(forType: .fileURL) == nil, "no file URL")
   let received = "你好 👋\nMac ⇄ PC"
   try expect(QuickDrop.writeText(received, to: board), "copy received text")
+  try expect(!shotClipboard.update(for: "com.apple.Terminal", board: board), "stop after new copy")
   try expect(board.string(forType: .string) == received, "received text replaces screenshot path")
   let hk = HotKey()
   let test = try Shortcut.parse(103, [.command, .option, .control, .shift])
@@ -530,7 +571,14 @@ private func streamError(_ code: SCStreamError.Code) -> NSError {
   _ = bindings.update([:])
   try expect(!bindings.handleLocal(hotkeyEvent(modifiers)), "panel shortcut released")
   try expect(hk.register(test), "recover shortcut on failed relaunch")
-  let view = CaptureView(image: fixture(), size: NSSize(width: 720, height: 460))
+  let front = CGRect(x: 70, y: 70, width: 580, height: 295)
+  let back = CGRect(x: 20, y: 40, width: 680, height: 380)
+  let view = CaptureView(
+    image: fixture(), size: NSSize(width: 720, height: 460),
+    windowRects: [
+      LumaRect(x: 140, y: 140, w: 1160, h: 590),
+      LumaRect(x: 40, y: 80, w: 1360, h: 760),
+    ])
   let w = NSWindow(
     contentRect: view.bounds, styleMask: .borderless, backing: .buffered, defer: false)
   w.isReleasedWhenClosed = false
@@ -541,6 +589,7 @@ private func streamError(_ code: SCStreamError.Code) -> NSError {
       with: type, location: NSPoint(x: x, y: 460 - y), modifierFlags: [], timestamp: 0,
       windowNumber: w.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 0.75)!
     switch type {
+    case .mouseMoved: view.mouseMoved(with: event)
     case .leftMouseDown: view.mouseDown(with: event)
     case .leftMouseDragged: view.mouseDragged(with: event)
     default: view.mouseUp(with: event)
@@ -553,8 +602,53 @@ private func streamError(_ code: SCStreamError.Code) -> NSError {
       isARepeat: false, keyCode: code)!
     view.keyDown(with: e)
   }
+  let otherDisplay = CanvasModel(view.model.image, size: view.bounds.size)
+  luma_all(otherDisplay.raw)
+  luma_down(otherDisplay.raw, LumaPoint(x: 120, y: 120))
+  luma_up(otherDisplay.raw, LumaPoint(x: 210, y: 190))
+  var clicked: Snapshot?
+  view.onActivate = { luma_clear(otherDisplay.raw) }
+  view.onSave = { clicked = $0 }
+  view.hover(at: CGPoint(x: 90, y: 90))
+  try expect(view.windowPreview == front && view.toolbar.isHidden, "preview before the first move")
+  key(36)
+  try expect(clicked == nil && !view.model.state.area.valid, "return ignores a preview")
+  let previewImage = try render(view, "test-window-preview")
+  let previewScale = previewImage.width / 720
+  try expect(
+    rgb(previewImage, x: 70 * previewScale, y: 156 * previewScale) == 0xffffff,
+    "candidate outline matches the crop border")
+  mouse(.mouseMoved, 50, 140)
+  try expect(view.windowPreview == back, "hover switches windows")
+  view.hover(at: nil)
+  try expect(
+    view.windowPreview == nil && otherDisplay.state.count == 1,
+    "hover and exit keep the other display's annotations")
+  mouse(.leftMouseDown, 71, 71)
+  mouse(.leftMouseDragged, 69, 69)
+  try expect(view.windowPreview == front && view.toolbar.isHidden, "press locks the actual target")
+  mouse(.leftMouseUp, 69, 69)
+  try expect(
+    view.windowPreview == nil && view.model.selection == front && !view.toolbar.isHidden
+      && view.model.state.mode == DrawMode.rectangle && !otherDisplay.state.area.valid,
+    "a click selects a window and enables annotations")
+  mouse(.leftMouseDown, 150, 140)
+  mouse(.leftMouseUp, 250, 190)
+  mouse(.mouseMoved, 50, 50)
+  try expect(view.windowPreview == nil && view.model.state.count == 1, "hover preserves annotated area")
+  key(36)
+  guard let clicked else { throw Failure("window selection did not finish") }
+  let crop = try clicked.rendered()
+  try expect(
+    crop.width == 1160 && crop.height == 590 && rgb(crop, x: 0, y: 0) == 0x15967a,
+    "2x window export uses source pixels without the preview outline")
+  key(45)
+  try expect(view.windowPreview == back && view.toolbar.isHidden, "reset restores the current hover")
   mouse(.leftMouseDown, 70, 70)
   mouse(.leftMouseDragged, 600, 310)
+  try expect(
+    view.windowPreview == nil && view.model.selection == CGRect(x: 70, y: 70, width: 530, height: 240),
+    "dragging from inside a window selects freely")
   mouse(.leftMouseUp, 650, 365)
   try expect(
     view.model.selection == NSRect(x: 70, y: 70, width: 580, height: 295),
@@ -820,6 +914,7 @@ private func streamError(_ code: SCStreamError.Code) -> NSError {
         try verifyQuitDuringSave()
         try verifyCleanupSchedule()
         try await verifyBitmap()
+        try verifyWindowGeometry()
         try verifyCore()
         try await verifyAccess()
       }

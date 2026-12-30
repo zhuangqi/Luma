@@ -22,6 +22,10 @@ typedef struct { uint64_t next_secs; uint32_t moved,failures; } LumaSweep;
 typedef struct { char *value; int32_t status; } LumaSaved;
 LumaSession *luma_new(double w, double h, double scale);
 void luma_free(LumaSession *s);
+// Copied synchronously, front to back, in local image pixels. NULL is valid for count=0.
+void luma_set_window_rects(LumaSession *s, const LumaRect *rects, size_t count);
+// Returns an empty rect when there is no preview. Does not change the selection.
+LumaRect luma_window_preview(const LumaSession *s, LumaPoint p);
 LumaState luma_state(const LumaSession *s);
 uint8_t luma_hit(const LumaSession *s, LumaPoint p);
 void luma_down(LumaSession *s, LumaPoint p);

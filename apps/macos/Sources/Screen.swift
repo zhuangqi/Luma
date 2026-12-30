@@ -4,6 +4,7 @@ import ScreenCaptureKit
 struct ScreenFrame {
   let id: CGDirectDisplayID
   let image: CGImage
+  let windowRects: [LumaRect]
 }
 
 enum Screens {
@@ -14,6 +15,53 @@ enum Screens {
     guard !content.displays.isEmpty else { throw Failure("未找到可用的显示器。") }
   }
 
+  // The on-screen Quartz list supplies front-to-back order. Keep only shareable
+  // application windows and dialogs, never Luma's own panels or desktop elements.
+  @MainActor private static func windowIDs(_ content: SCShareableContent) -> Set<CGWindowID> {
+    let ownPID = ProcessInfo.processInfo.processIdentifier
+    let levels: [NSWindow.Level] = [.normal, .floating, .modalPanel]
+    return Set(content.windows.compactMap { window -> CGWindowID? in
+      guard let owner = window.owningApplication, owner.processID != ownPID,
+        levels.contains(NSWindow.Level(rawValue: window.windowLayer))
+      else { return nil }
+      return window.windowID
+    })
+  }
+
+  private static func windowBounds(_ eligible: Set<CGWindowID>) -> [CGRect] {
+    guard !eligible.isEmpty,
+      let info = CGWindowListCopyWindowInfo(
+        [.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [NSDictionary]
+    else { return [] }
+    return info.compactMap { entry in
+      guard let id = entry[kCGWindowNumber] as? CGWindowID, eligible.contains(id),
+        let alpha = entry[kCGWindowAlpha] as? NSNumber, alpha.doubleValue > 0,
+        let bounds = entry[kCGWindowBounds] as? NSDictionary
+      else { return nil }
+      return CGRect(dictionaryRepresentation: bounds as CFDictionary)
+    }
+  }
+
+  // Both inputs use Quartz's global top-left coordinates. Project the clipped
+  // edges independently so adjacent windows share a pixel boundary at any scale.
+  static func windowRects(_ windows: [CGRect], display: CGRect, pixels: CGSize) -> [LumaRect] {
+    guard !display.isEmpty else { return [] }
+    let sx = pixels.width / display.width, sy = pixels.height / display.height
+    var rects: [LumaRect] = []
+    for window in windows {
+      let clip = window.intersection(display)
+      guard !clip.isEmpty else { continue }
+      let x = ((clip.minX - display.minX) * sx).rounded()
+      let y = ((clip.minY - display.minY) * sy).rounded()
+      let w = ((clip.maxX - display.minX) * sx).rounded() - x
+      let h = ((clip.maxY - display.minY) * sy).rounded() - y
+      guard w >= 2, h >= 2 else { continue }
+      rects.append(LumaRect(x: x, y: y, w: w, h: h))
+      if clip == display { break }
+    }
+    return rects
+  }
+
   @MainActor static func capture() async throws -> [ScreenFrame] {
     let content = try await SCShareableContent.excludingDesktopWindows(
       false, onScreenWindowsOnly: true)
@@ -21,8 +69,13 @@ enum Screens {
       $0.processID == ProcessInfo.processInfo.processIdentifier
     }
     let displays = Set(NSScreen.screens.compactMap(\.displayID))
+    // Query Quartz once in parallel with the display grabs. Only immutable
+    // window IDs cross threads, not AppKit objects or screen buffers.
+    let ids = windowIDs(content)
+    let windows = Task.detached(priority: .userInitiated) { windowBounds(ids) }
     let jobs = content.displays.filter { displays.contains($0.displayID) }.map { display in
       Task { @MainActor in
+        let bounds = CGDisplayBounds(display.displayID)
         let filter = SCContentFilter(
           display: display, excludingApplications: selfApps, exceptingWindows: [])
         let settings = SCStreamConfiguration()
@@ -33,7 +86,10 @@ enum Screens {
         settings.captureResolution = .best
         let image = try await SCScreenshotManager.captureImage(
           contentFilter: filter, configuration: settings)
-        return ScreenFrame(id: display.displayID, image: image)
+        let pixels = CGSize(width: image.width, height: image.height)
+        return ScreenFrame(
+          id: display.displayID, image: image,
+          windowRects: windowRects(await windows.value, display: bounds, pixels: pixels))
       }
     }
     var frames = [ScreenFrame]()

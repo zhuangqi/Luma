@@ -6,6 +6,14 @@ use crate::{
     theme::WindowColors,
 };
 
+#[test]
+fn path_only_for_console_windows() {
+    assert!(terminal_class(b"ConsoleWindowClass"));
+    assert!(terminal_class(b"CASCADIA_HOSTING_WINDOW_CLASS"));
+    assert!(!terminal_class(b"Chrome_WidgetWin_1"));
+    assert!(!terminal_class(b""));
+}
+
 unsafe fn child_bounds(hwnd: HWND, child: HWND) -> RECT {
     assert!(!child.is_null());
     let mut bounds = RECT::default();

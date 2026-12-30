@@ -1,4 +1,4 @@
-use luma_core::{save_png, Saved};
+use luma_core::save_png;
 use std::{
     ffi::OsString,
     fs, io,
@@ -38,6 +38,12 @@ pub struct Library {
     pub root: PathBuf,
     pub private: PathBuf,
 }
+pub struct SavedShot {
+    pub path: PathBuf,
+    pub tracked: bool,
+    png: Vec<u8>,
+    dib: Vec<u8>,
+}
 impl Library {
     pub unsafe fn new() -> Option<Self> {
         Some(Self {
@@ -48,7 +54,7 @@ impl Library {
     pub fn receipts(&self) -> PathBuf {
         self.private.join("Receipts")
     }
-    pub fn save(&self, pixels: &[u8], w: u32, h: u32) -> io::Result<Saved> {
+    pub fn save(&self, pixels: &[u8], w: u32, h: u32) -> io::Result<SavedShot> {
         let mut time = SYSTEMTIME::default();
         unsafe { GetLocalTime(&mut time) };
         let stamp = format!(
@@ -65,7 +71,13 @@ impl Library {
             writer.write_image_data(pixels).map_err(io::Error::other)?;
             writer.finish().map_err(io::Error::other)?;
         }
-        save_png(&self.root, &self.receipts(), &stamp, &png)
+        let saved = save_png(&self.root, &self.receipts(), &stamp, &png)?;
+        Ok(SavedShot {
+            path: saved.path,
+            tracked: saved.tracked,
+            png,
+            dib: crate::dib::from_rgb(pixels, w, h),
+        })
     }
     pub unsafe fn open(&self, owner: HWND) -> bool {
         fs::create_dir_all(&self.root).is_ok()
@@ -84,31 +96,151 @@ pub unsafe fn copy_path(hwnd: HWND, p: &Path) -> bool {
     copy_wide(hwnd, &wpath(p))
 }
 pub unsafe fn copy_wide(hwnd: HWND, bytes: &[u16]) -> bool {
-    const UNICODE_TEXT: u32 = 13;
-    let mem = GlobalAlloc(GMEM_MOVEABLE, bytes.len() * 2);
-    if mem.is_null() {
-        return false;
+    write_clipboard(hwnd, Content::Text(bytes), None)
+}
+
+pub unsafe fn current_shot(owner: HWND, sequence: u32) -> bool {
+    sequence != 0 && sequence == GetClipboardSequenceNumber() && GetClipboardOwner() == owner
+}
+
+pub unsafe fn copy_shot(
+    hwnd: HWND,
+    shot: &SavedShot,
+    as_path: bool,
+    expected: Option<u32>,
+) -> bool {
+    if as_path {
+        write_clipboard(hwnd, Content::Text(&wpath(&shot.path)), expected)
+    } else {
+        write_clipboard(hwnd, Content::Image(shot), expected)
     }
-    let dst = GlobalLock(mem);
-    if dst.is_null() {
-        GlobalFree(mem);
-        return false;
+}
+
+enum Content<'a> {
+    Text(&'a [u16]),
+    Image(&'a SavedShot),
+}
+
+// SetClipboardData takes ownership only on success.
+struct Block(HGLOBAL);
+impl Drop for Block {
+    fn drop(&mut self) {
+        unsafe {
+            GlobalFree(self.0);
+        }
     }
-    std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst.cast(), bytes.len());
-    GlobalUnlock(mem);
+}
+impl Block {
+    unsafe fn new(bytes: &[u8]) -> Option<Self> {
+        let mem = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, bytes.len());
+        if mem.is_null() {
+            return None;
+        }
+        let block = Self(mem);
+        let dst = GlobalLock(mem);
+        if dst.is_null() {
+            return None;
+        }
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst.cast(), bytes.len());
+        GlobalUnlock(mem);
+        Some(block)
+    }
+    unsafe fn publish(self, format: u32) -> bool {
+        if format == 0 || SetClipboardData(format, self.0).is_null() {
+            return false;
+        }
+        std::mem::forget(self);
+        true
+    }
+}
+
+pub const CF_DIB: u32 = 8;
+pub const CF_UNICODETEXT: u32 = 13;
+
+unsafe fn clipboard_blocks(content: Content<'_>) -> Option<Vec<(u32, Block)>> {
+    let mut blocks = Vec::with_capacity(2);
+    match content {
+        Content::Image(shot) => {
+            let png = RegisterClipboardFormatW(wide("PNG").as_ptr());
+            if png != 0 {
+                if let Some(data) = Block::new(&shot.png) {
+                    blocks.push((png, data));
+                }
+            }
+            if let Some(data) = Block::new(&shot.dib) {
+                blocks.push((CF_DIB, data));
+            }
+        }
+        Content::Text(text) => {
+            let bytes =
+                std::slice::from_raw_parts(text.as_ptr().cast(), std::mem::size_of_val(text));
+            blocks.push((CF_UNICODETEXT, Block::new(bytes)?));
+        }
+    }
+    (!blocks.is_empty()).then_some(blocks)
+}
+
+unsafe fn write_clipboard(hwnd: HWND, content: Content<'_>, expected: Option<u32>) -> bool {
+    let Some(blocks) = clipboard_blocks(content) else {
+        return false;
+    };
     for _ in 0..6 {
         if OpenClipboard(hwnd) != 0 {
-            let ok = EmptyClipboard() != 0 && !SetClipboardData(UNICODE_TEXT, mem).is_null();
-            CloseClipboard();
-            if !ok {
-                GlobalFree(mem);
+            let mut copied = false;
+            // A copy in another app may have won the race while we prepared the image.
+            if expected.is_none_or(|seq| current_shot(hwnd, seq)) && EmptyClipboard() != 0 {
+                for (format, block) in blocks {
+                    copied |= block.publish(format);
+                }
             }
-            return ok;
+            CloseClipboard();
+            return copied;
         }
         std::thread::sleep(std::time::Duration::from_millis(8));
     }
-    GlobalFree(mem);
     false
+}
+
+#[test]
+fn screenshot_formats_and_quick_drop() {
+    use crate::quick_drop::clipboard_payload;
+    use luma_core::transfer::Payload;
+
+    let dir = std::env::temp_dir().join(format!("LumaClipboard-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let lib = Library {
+        root: dir.join("临时 测试"),
+        private: dir.join("private"),
+    };
+    let shot = lib.save(&[255, 0, 0, 0, 0, 255], 1, 2).unwrap();
+    let original = fs::read(&shot.path).unwrap();
+    fs::remove_dir_all(dir).unwrap();
+
+    // Read the same movable blocks Win32 would receive, without opening the user's clipboard.
+    unsafe {
+        let path = wpath(&shot.path);
+        let png = RegisterClipboardFormatW(wide("PNG").as_ptr());
+        let get = |blocks: &[(u32, Block)], format| {
+            blocks
+                .iter()
+                .find(|(id, _)| *id == format)
+                .map_or(null_mut(), |(_, block)| block.0)
+        };
+        let image = clipboard_blocks(Content::Image(&shot)).unwrap();
+        let picture = clipboard_payload(None, |format| get(&image, format));
+        assert!(matches!(picture, Some(Payload::Image(data)) if data.starts_with(&original)));
+        assert_eq!(image.iter().map(|b| b.0).collect::<Vec<_>>(), [png, CF_DIB]);
+        assert!(get(&image, CF_UNICODETEXT).is_null());
+        let text = clipboard_blocks(Content::Text(&path)).unwrap();
+        let file = clipboard_payload(Some(&shot.path), |format| get(&text, format));
+        assert!(
+            matches!(file, Some(Payload::Paths(paths)) if paths.as_slice() == std::slice::from_ref(&shot.path))
+        );
+        assert_eq!(text.len(), 1);
+        assert_eq!(text[0].0, CF_UNICODETEXT);
+        let only_path = clipboard_payload(None, |format| get(&text, format));
+        assert!(matches!(only_path, Some(Payload::Text(t)) if Path::new(&t) == shot.path));
+    }
 }
 pub unsafe fn recycle(path: &Path) -> bool {
     // No direct DeleteFile fallback. Reject remote drives; tell the shell to warn

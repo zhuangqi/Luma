@@ -1,4 +1,4 @@
-#[cfg(not(windows))]
+#[cfg(any(not(windows), test))]
 mod ffi;
 mod session;
 mod store;

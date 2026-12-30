@@ -50,15 +50,18 @@ final class CaptureView: NSView {
   private var toolbarHidden = false
   private var dragHit: UInt8 = 0
   private var mouseIsDown = false
+  private var pointer: CGPoint?
+  private(set) var windowPreview: CGRect?
 
   override var isFlipped: Bool { true }
   override var acceptsFirstResponder: Bool { true }
   override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
   init(
-    image: CGImage, size: CGSize, borderRGB: UInt32 = Preferences.defaultBorder,
+    image: CGImage, size: CGSize, windowRects: [LumaRect] = [],
+    borderRGB: UInt32 = Preferences.defaultBorder,
     inkRGB: UInt32 = Preferences.defaultInk
   ) {
-    model = CanvasModel(image, size: size)
+    model = CanvasModel(image, size: size, windowRects: windowRects)
     toolbar = CaptureToolbar(inkRGB: inkRGB)
     luma_tool(model.raw, DrawMode.select, inkRGB, model.state.width)
     super.init(frame: CGRect(origin: .zero, size: size))
@@ -104,6 +107,10 @@ final class CaptureView: NSView {
     addSubview(hint)
     addSubview(toolbar)
     toolbar.onAction = { [weak self] in self?.action($0) }
+    // Other displays must receive hover events without becoming the key window.
+    addTrackingArea(NSTrackingArea(
+      rect: .zero, options: [.inVisibleRect, .activeAlways, .mouseEnteredAndExited, .mouseMoved],
+      owner: self, userInfo: nil))
     refresh()
   }
   required init?(coder: NSCoder) { fatalError() }
@@ -150,20 +157,33 @@ final class CaptureView: NSView {
       shape.strokeColor = srgb(stroke.rgb)
     }
   }
-  func refresh() {
+  func hover(at point: CGPoint?) {
+    guard !mouseIsDown else { return }
+    pointer = point
+    refresh(hoverOnly: true)
+  }
+  func refresh(hoverOnly: Bool = false) {
     let s = model.state
-    let a = model.selection
     let exists = s.area.valid
+    let preview = exists ? nil : pointer.flatMap { model.windowPreview(at: $0) }
+    if hoverOnly && preview == windowPreview { return }
+    windowPreview = preview
+    // Only the shade and outline follow a candidate. Handles, annotations, the
+    // toolbar and export continue to use the committed selection.
+    let a = model.selection
+    let outline = preview ?? a
+    let showOutline = exists || preview != nil
     CATransaction.begin()
     CATransaction.setDisableActions(true)
     let cutout = CGMutablePath()
     cutout.addRect(bounds)
-    if exists { cutout.addRect(a) }
+    if showOutline { cutout.addRect(outline) }
     shade.path = cutout
     cropMask.path = CGPath(rect: a, transform: nil)
     // Align odd-pixel strokes on non-Retina displays without changing the actual crop.
     let offset = Int(model.sx.rounded()) % 2 == 1 ? 0.5 / model.sx : 0
-    frameLine.path = exists ? CGPath(rect: a.insetBy(dx: offset, dy: offset), transform: nil) : nil
+    frameLine.path = showOutline
+      ? CGPath(rect: outline.insetBy(dx: offset, dy: offset), transform: nil) : nil
     frameBacking.path = frameLine.path
     let dots = CGMutablePath()
     if exists && s.idle != 0 {
@@ -177,8 +197,13 @@ final class CaptureView: NSView {
     updateMarks(s)
     hint.isHidden = toolbarHidden || (exists && s.idle == 0 && dragHit == 32)
     if !hint.isHidden {
-      let label =
-        exists ? "\(Int(s.area.w)) × \(Int(s.area.h)) px" : "拖动框选    ·    ⌘A 全屏    ·    Esc 取消"
+      let label: String
+      if exists {
+        label = "\(Int(s.area.w)) × \(Int(s.area.h)) px"
+      } else {
+        let click = preview == nil ? "" : "单击选中窗口    ·    "
+        label = click + "拖动框选    ·    ⌘A 全屏    ·    Esc 取消"
+      }
       if hint.stringValue != label {
         hint.stringValue = label
         hint.sizeToFit()
@@ -206,7 +231,7 @@ final class CaptureView: NSView {
       if toolbar.frame.intersects(hint.frame) { hint.isHidden = true }
     }
     CATransaction.commit()
-    if s.idle != 0 { window?.invalidateCursorRects(for: self) }
+    if !hoverOnly && s.idle != 0 { window?.invalidateCursorRects(for: self) }
   }
 
   func action(_ tool: Tool) {
@@ -284,7 +309,9 @@ final class CaptureView: NSView {
     window?.makeKey()
     window?.makeFirstResponder(self)
     onActivate()
-    let p = model.pixel(point(event))
+    let location = point(event)
+    pointer = location
+    let p = model.pixel(location)
     dragHit = luma_hit(model.raw, p)
     if event.clickCount == 2
       && (dragHit == 16 || (dragHit == 32 && model.state.mode == DrawMode.rectangle))
@@ -298,19 +325,28 @@ final class CaptureView: NSView {
   }
   override func mouseDragged(with event: NSEvent) {
     guard mouseIsDown else { return }
-    luma_drag(model.raw, model.pixel(point(event)))
-    refresh()
+    let p = point(event)
+    pointer = p
+    luma_drag(model.raw, model.pixel(p))
+    refresh(hoverOnly: windowPreview != nil)
   }
   override func mouseUp(with event: NSEvent) {
     guard mouseIsDown else { return }
     mouseIsDown = false
-    luma_up(model.raw, model.pixel(point(event)))
+    let p = point(event)
+    pointer = p
+    luma_up(model.raw, model.pixel(p))
     refresh()
     dragHit = 0
   }
   override func rightMouseDown(with event: NSEvent) { action(.cancel) }
+  override func mouseEntered(with event: NSEvent) { hover(at: point(event)) }
+  override func mouseExited(with event: NSEvent) { hover(at: nil) }
   override func mouseMoved(with event: NSEvent) {
     let p = point(event)
+    hover(at: p)
+    // The canvas already has a crosshair. A preview has no handles or tools.
+    if windowPreview != nil { return }
     if !toolbar.isHidden && toolbar.frame.contains(p) {
       NSCursor.pointingHand.set()
       return

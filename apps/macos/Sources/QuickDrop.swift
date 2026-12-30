@@ -407,6 +407,12 @@ final class QuickDrop: NSObject, ObservableObject, NSWindowDelegate {
     {
       return send(urls)
     }
+    if board.name == .general, screenshotChange == board.changeCount,
+      let last = latest(), FileManager.default.fileExists(atPath: last.path),
+      board.availableType(from: [.png]) != nil || board.string(forType: .string) == last.path
+    {
+      return send([last])
+    }
     if let png = board.data(forType: .png) {
       return png.withUnsafeBytes { raw in
         if let e = luma_drop_image(handle, raw.bindMemory(to: UInt8.self).baseAddress, raw.count) {
@@ -428,11 +434,6 @@ final class QuickDrop: NSObject, ObservableObject, NSWindowDelegate {
       }
     }
     if let text = board.string(forType: .string), !text.contains("\0") {
-      if board.name == .general, screenshotChange == board.changeCount,
-        let last = latest(), text == last.path
-      {
-        return send([last])
-      }
       return action("text", text)
     }
     report("请复制文件、图片或文本")

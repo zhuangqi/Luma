@@ -437,7 +437,7 @@ struct PreferencesView: View {
         separator
         HStack(spacing: 12) {
           Image(systemName: "doc.on.clipboard").frame(width: 32).accessibilityHidden(true)
-          Text("截图后自动复制文件路径，按 ⌘V 粘贴")
+          Text("独立终端粘贴路径，其他窗口粘贴图片")
           Spacer()
         }.font(.system(size: 12)).foregroundStyle(WindowColors.note)
           .padding(.horizontal, 16).frame(height: 38)

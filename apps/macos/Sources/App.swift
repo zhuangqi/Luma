@@ -45,6 +45,39 @@ final class CleanupSchedule {
   }
 }
 
+struct ScreenshotClipboard {
+  let url: URL
+  let png: Data
+  private(set) var change: Int?
+  private var asPath = false
+
+  init(url: URL, png: Data) {
+    self.url = url
+    self.png = png
+  }
+  static func terminal(_ bundle: String?) -> Bool {
+    switch bundle?.lowercased() {
+    case "com.apple.terminal", "com.googlecode.iterm2", "com.mitchellh.ghostty",
+      "dev.warp.warp-stable", "org.alacritty", "net.kovidgoyal.kitty",
+      "com.github.wez.wezterm", "co.zeit.hyper":
+      return true
+    default: return false
+    }
+  }
+  mutating func update(for bundle: String?, board: NSPasteboard = .general) -> Bool {
+    let path = Self.terminal(bundle)
+    if let change {
+      guard change == board.changeCount else { return false }
+      if path == asPath { return true }
+    }
+    let copied = path ? Library.copyPath(url, to: board) : Library.copyScreenshot(png, to: board)
+    guard copied else { return false }
+    asPath = path
+    change = board.changeCount
+    return true
+  }
+}
+
 @MainActor
 final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
   private let prefs = Preferences()
@@ -62,6 +95,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
   private let cleanupIO = DispatchQueue(label: "app.luma.capture.cleanup", qos: .utility)
   private let io = DispatchQueue(label: "app.luma.capture.io", qos: .userInitiated)
   private var lastURL: URL?
+  private var clipboardShot: ScreenshotClipboard?
   private let drop = QuickDrop()
 
   private let notifications = TransferNotifications()
@@ -114,6 +148,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         && self.preferences?.attachedSheet == nil
     }
     updateFeatures()
+    NSWorkspace.shared.notificationCenter.addObserver(
+      self, selector: #selector(pasteTargetChanged), name: NSWorkspace.didActivateApplicationNotification,
+      object: nil)
     NSWorkspace.shared.notificationCenter.addObserver(
       self, selector: #selector(wake), name: NSWorkspace.didWakeNotification, object: nil)
     NSWorkspace.shared.notificationCenter.addObserver(
@@ -178,6 +215,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
       directShortcut: prefs.activeShortcut(.direct), captureEnabled: prefs.captureEnabled)
     updateMenu()
     if lastCaptureEnabled != prefs.captureEnabled {
+      if !prefs.captureEnabled { clipboardShot = nil }
       lastCaptureEnabled = prefs.captureEnabled
       if prefs.captureEnabled, preferences?.isVisible == true { prefs.access.refresh() }
       sweep()
@@ -274,10 +312,30 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
     copy(lastURL, screen: nil)
   }
-  private func copy(_ url: URL, screen: NSScreen?) {
-    let copied = Library.copyPath(url)
+  @objc private func pasteTargetChanged() {
+    guard var shot = clipboardShot else { return }
+    guard let front = NSWorkspace.shared.frontmostApplication, front != .current else { return }
+    guard shot.update(for: front.bundleIdentifier) else {
+      clipboardShot = nil
+      drop.screenshotChange = nil
+      return
+    }
+    clipboardShot = shot
+    drop.screenshotChange = shot.change
+  }
+  private func copy(_ url: URL, png: Data? = nil, screen: NSScreen?) {
+    clipboardShot = nil
+    let copied: Bool
+    if let png {
+      var shot = ScreenshotClipboard(url: url, png: png)
+      copied = shot.update(for: NSWorkspace.shared.frontmostApplication?.bundleIdentifier)
+      if copied { clipboardShot = shot }
+    } else {
+      copied = Library.copyPath(url)
+    }
     drop.screenshotChange = copied ? NSPasteboard.general.changeCount : nil
-    toast.show(copied ? "✓  已复制文件路径    ⌘ V 粘贴" : "已保存，剪贴板暂不可用", screen: screen)
+    let message = png != nil ? "✓  已复制截图，终端粘贴路径，其他窗口粘贴图片" : "✓  已复制文件路径    ⌘ V 粘贴"
+    toast.show(copied ? message : "已保存，剪贴板暂不可用", screen: screen)
   }
   @objc private func showFolder() {
     do {
@@ -404,7 +462,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     for screen in NSScreen.screens {
       guard let frame = frames.first(where: { $0.id == screen.displayID }) else { continue }
       let view = CaptureView(
-        image: frame.image, size: screen.frame.size,
+        image: frame.image, size: screen.frame.size, windowRects: frame.windowRects,
         borderRGB: prefs.borderRGB, inkRGB: prefs.inkRGB)
       let window = CaptureWindow(screen: screen, canvas: view)
       view.onCancel = { [weak self] in self?.dismiss() }
@@ -412,9 +470,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
       view.onActivate = { [weak self, weak view] in
         guard let self else { return }
         for w in self.overlay where w.contentView !== view {
-          if let canvas = w.contentView as? CaptureView, canvas.model.state.area.valid {
-            canvas.action(.reset)
-          }
+          guard let canvas = w.contentView as? CaptureView else { continue }
+          canvas.hover(at: nil)
+          if canvas.model.state.area.valid { canvas.action(.reset) }
         }
       }
       overlay.append(window)
@@ -422,8 +480,12 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     guard !overlay.isEmpty else { throw Failure("未找到可用的显示器。") }
     NSApp.unhideWithoutActivation()
     NSApp.activate()
+    let pointer = NSEvent.mouseLocation
+    let active = overlay.first(where: { $0.frame.contains(pointer) }) ?? overlay[0]
+    if let canvas = active.contentView as? CaptureView {
+      canvas.hover(at: canvas.convert(active.convertPoint(fromScreen: pointer), from: nil))
+    }
     for w in overlay { w.orderFrontRegardless() }
-    let active = overlay.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? overlay[0]
     active.makeKeyAndOrderFront(nil)
     NSCursor.crosshair.set()
   }
@@ -453,11 +515,13 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     dismiss()
     io.async {
       do {
-        let saved = try Library.standard.save(snap.png())
+        let png = try snap.png()
+        let saved = try Library.standard.save(png)
         DispatchQueue.main.async {
           self.lastURL = saved.url
           self.updateMenu()
-          self.copy(saved.url, screen: NSScreen.screens.first(where: { $0.displayID == displayID }))
+          self.copy(
+            saved.url, png: png, screen: NSScreen.screens.first(where: { $0.displayID == displayID }))
           if let quit = self.activity.finishSaving(success: true) {
             NSApp.reply(toApplicationShouldTerminate: quit)
             return
@@ -509,6 +573,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         self.cleanupWork = nil
         if result.failures > 0 { self.prefs.cleanupNotice = "部分截图暂时无法移至废纸篓，稍后会重试。" }
         if let url = self.lastURL, !FileManager.default.fileExists(atPath: url.path) {
+          self.clipboardShot = nil
           self.lastURL = nil
           self.updateMenu()
         }

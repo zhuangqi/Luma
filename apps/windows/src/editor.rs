@@ -1,10 +1,11 @@
+mod windows;
 use crate::{graphics::*, settings::Colors};
-use luma_core::{Mode, Point, Session, DRAW, MOVE};
+use luma_core::{Mode, Point, Rect, Session, DRAW, MOVE};
 use std::ptr::null;
 use windows_sys::Win32::{
     Foundation::*,
     Graphics::Gdi::*,
-    UI::{HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+    UI::{Controls::WM_MOUSELEAVE, HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
 
 const COLORS: [u32; 6] = [0xff514c, 0xffcd31, 0x26d990, 0x3095ff, 0xffffff, 0x172032];
@@ -34,6 +35,7 @@ pub struct Editor {
     shaded: Surface,
     buf: Surface,
     pub model: Session,
+    preview: Option<Rect>,
     colors: Colors,
     scale: f64,
     font: Font,
@@ -60,7 +62,10 @@ impl Editor {
         GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut y);
         let scale = dpi.max(96) as f64 / 96.;
         let shot = Surface::freeze(screen)?;
-        Self::from_surface(screen, shot, scale, colors)
+        let windows = windows::capture(screen);
+        let mut editor = Self::from_surface(screen, shot, scale, colors)?;
+        editor.model.set_window_rects(windows);
+        Some(editor)
     }
     unsafe fn from_surface(
         screen: RECT,
@@ -85,6 +90,7 @@ impl Editor {
             shaded,
             buf,
             model,
+            preview: None,
             colors,
             scale,
             font,
@@ -95,6 +101,62 @@ impl Editor {
     }
     fn px(&self, x: i32) -> i32 {
         (x as f64 * self.scale).round() as i32
+    }
+    fn hint(&self, window: bool) -> (RECT, &'static str) {
+        let (width, text) = if window {
+            (
+                440,
+                "单击选中窗口   ·   拖动框选   ·   Ctrl+A 全屏   ·   Esc 取消",
+            )
+        } else {
+            (320, "拖动框选   ·   Ctrl+A 全屏   ·   Esc 取消")
+        };
+        let w = self.px(width);
+        (
+            rect((self.shot.w - w) / 2, self.shot.h / 5, w, self.px(34)),
+            text,
+        )
+    }
+    // Called after the overlay becomes visible and when resetting without a move.
+    pub unsafe fn refresh_pointer(&mut self, hwnd: HWND) {
+        let mut pt = POINT::default();
+        let cursor = (GetCursorPos(&mut pt) != 0).then(|| {
+            Point::new(
+                (pt.x - self.screen.left) as f64,
+                (pt.y - self.screen.top) as f64,
+            )
+        });
+        self.hover(hwnd, cursor);
+    }
+    unsafe fn hover(&mut self, hwnd: HWND, cursor: Option<Point>) {
+        let next = cursor.and_then(|p| self.model.window_preview(p));
+        if self.preview == next {
+            return;
+        }
+        if self.preview.is_none() {
+            TrackMouseEvent(&mut TRACKMOUSEEVENT {
+                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: hwnd,
+                ..Default::default()
+            });
+        }
+        // Moving within the same candidate is allocation-free and never paints.
+        // On transitions, restore only the previous cutout and reveal the next.
+        let pad = self.px(1) + 1;
+        for a in [self.preview, next].into_iter().flatten() {
+            let dirty = rect(
+                a.x as i32 - pad,
+                a.y as i32 - pad,
+                a.w as i32 + pad * 2,
+                a.h as i32 + pad * 2,
+            );
+            InvalidateRect(hwnd, &dirty, 0);
+        }
+        if self.preview.is_some() != next.is_some() {
+            InvalidateRect(hwnd, &self.hint(true).0, 0);
+        }
+        self.preview = next;
     }
     fn buttons(&self) -> Vec<Button> {
         let s = &self.model;
@@ -176,10 +238,9 @@ impl Editor {
     }
     pub unsafe fn paint(&self, output: HDC, dirty: RECT) {
         let s = &self.model;
-        let a = s.area;
+        let a = self.preview.unwrap_or(s.area);
         let dc = self.buf.dc;
         let w = self.buf.w;
-        let h = self.buf.h;
         let saved = SaveDC(dc);
         let (x0, y0, dw, dh) = (
             dirty.left,
@@ -226,7 +287,7 @@ impl Editor {
             };
             outline(1, edge);
             outline(0, border);
-            if s.idle() {
+            if s.area.valid() && s.idle() {
                 for x1 in [x, (x + r) / 2, r] {
                     for y1 in [y, (y + b) / 2, b] {
                         if x1 == (x + r) / 2 && y1 == (y + b) / 2 {
@@ -253,7 +314,7 @@ impl Editor {
                     }
                 }
             }
-            if !self.hide && (s.idle() || s.mode == Mode::Select) {
+            if s.area.valid() && !self.hide && (s.idle() || s.mode == Mode::Select) {
                 let l = x.min(w - self.px(145)).max(0);
                 let top = if y > self.px(40) {
                     y - self.px(37)
@@ -271,17 +332,11 @@ impl Editor {
                     DT_CENTER,
                 );
             }
-        } else {
-            let hint = rect((w - self.px(320)) / 2, h / 5, self.px(320), self.px(34));
+        }
+        if !s.area.valid() {
+            let (hint, text) = self.hint(self.preview.is_some());
             rounded(dc, hint, 0x151722, self.px(9));
-            label(
-                dc,
-                &self.font,
-                "拖动框选   ·   Ctrl+A 全屏   ·   Esc 取消",
-                hint,
-                0xffffff,
-                DT_CENTER,
-            );
+            label(dc, &self.font, text, hint, 0xffffff, DT_CENTER);
         }
         let tools = self.buttons();
         if let (Some(first), Some(last)) = (tools.first(), tools.last()) {
@@ -361,7 +416,21 @@ impl Editor {
                     self.drawing_pen = self.model.mode == Mode::Pen && self.model.hit(p) == DRAW;
                     SetCapture(hwnd);
                     self.model.down(p);
+                    if !self.model.area.valid() {
+                        self.hover(hwnd, Some(p));
+                        return Decision::Keep;
+                    }
                 }
+            }
+            WM_MOUSELEAVE => {
+                if !self.drag {
+                    self.hover(hwnd, None);
+                }
+                return Decision::Keep;
+            }
+            WM_MOUSEMOVE if !self.drag => {
+                self.hover(hwnd, Some(p));
+                return Decision::Keep;
             }
             WM_MOUSEMOVE if self.drag => {
                 // A spline can change its previous segment as a new point arrives.
@@ -387,6 +456,10 @@ impl Editor {
                     return Decision::Keep;
                 }
                 self.model.drag(p);
+                if self.preview.is_some() && self.model.window_preview(p).is_some() {
+                    return Decision::Keep;
+                }
+                self.preview = None;
             }
             WM_LBUTTONUP if self.drag => {
                 self.drag = false;
@@ -415,6 +488,11 @@ impl Editor {
             }
             _ => return Decision::Keep,
         }
+        if self.model.area.valid() {
+            self.preview = None;
+        } else if !self.drag {
+            self.refresh_pointer(hwnd);
+        }
         InvalidateRect(hwnd, null(), 0);
         result
     }
@@ -423,6 +501,79 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_hover_click_and_manual_drag_on_a_frozen_surface() {
+        unsafe {
+            let _graphics = GdiPlus::start().unwrap();
+            let screen = rect(0, 0, 1024, 640);
+            let shot = Surface::new(1024, 640).unwrap();
+            let output = Surface::new(1024, 640).unwrap();
+            fill(shot.dc, screen, 0xffffff);
+            let mut e = Editor::from_surface(screen, shot, 1.25, Colors::default()).unwrap();
+            let p = Point::new;
+            let front = Rect::from_corners(p(40., 60.), p(400., 380.));
+            let back = Rect::from_corners(p(200., 20.), p(990., 590.));
+            e.model.set_window_rects(vec![front, back]);
+            // Hidden window for capture/paint messages, no desktop screenshot.
+            let hwnd = CreateWindowExW(
+                0,
+                windows_sys::w!("STATIC"),
+                null(),
+                WS_POPUP,
+                0,
+                0,
+                1024,
+                640,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                null(),
+            );
+            assert!(!hwnd.is_null());
+            let xy = |x: isize, y: isize| x | (y << 16);
+            e.event(hwnd, WM_MOUSEMOVE, 0, xy(300, 300));
+            assert_eq!(e.preview, Some(front));
+            assert!(!e.model.area.valid() && e.buttons().is_empty());
+            assert!(matches!(e.tool(Tool::Finish), Decision::Keep));
+            e.paint(output.dc, screen);
+            assert_eq!(GetPixel(output.dc, 150, 300), bgr(0xffffff));
+            assert_ne!(GetPixel(output.dc, 800, 300), bgr(0xffffff));
+            ValidateRect(hwnd, null());
+            for x in 50..390 {
+                e.event(hwnd, WM_MOUSEMOVE, 0, xy(x, 300));
+            }
+            assert_eq!(GetUpdateRect(hwnd, std::ptr::null_mut(), 0), 0);
+            e.event(hwnd, WM_MOUSEMOVE, 0, xy(800, 300));
+            assert_eq!(e.preview, Some(back));
+            e.paint(output.dc, screen);
+            assert_ne!(GetPixel(output.dc, 150, 300), bgr(0xffffff));
+            assert_eq!(GetPixel(output.dc, 800, 300), bgr(0xffffff));
+            e.event(hwnd, WM_MOUSELEAVE, 0, 0);
+            assert!(e.preview.is_none());
+            e.event(hwnd, WM_LBUTTONDOWN, 0, xy(399, 300));
+            e.event(hwnd, WM_MOUSEMOVE, 0, xy(401, 300));
+            assert_eq!(e.preview, Some(front));
+            e.event(hwnd, WM_LBUTTONUP, 0, xy(401, 300));
+            assert_eq!(e.model.area, front);
+            assert!(e.preview.is_none() && !e.buttons().is_empty());
+            assert_eq!(e.model.mode, Mode::Rectangle);
+            let (rgb, w, h) = e.shot.export(e.model.area, &e.model.strokes).unwrap();
+            assert_eq!((w, h), (360, 320));
+            assert!(rgb.iter().all(|&v| v == 255));
+            e.event(hwnd, WM_KEYDOWN, VK_N as usize, 0);
+            e.event(hwnd, WM_LBUTTONDOWN, 0, xy(800, 300));
+            e.event(hwnd, WM_MOUSEMOVE, 0, xy(340, 200));
+            assert!(e.preview.is_none());
+            e.event(hwnd, WM_LBUTTONUP, 0, xy(300, 100));
+            assert_eq!(
+                e.model.area,
+                Rect::from_corners(p(300., 100.), p(800., 300.))
+            );
+            assert!(matches!(e.tool(Tool::Finish), Decision::Save));
+            DestroyWindow(hwnd);
+        }
+    }
 
     #[test]
     fn moved_preview_matches_cropped_ink_without_a_screen_capture() {

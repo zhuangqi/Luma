@@ -246,17 +246,28 @@ fn failed_final_receipt_does_not_announce_success() {
         link.wire.flush().unwrap();
         let vault = hub.shared.vault.get().unwrap();
         let key = (peer.id(), [8; 16]);
-        wait_until(
-            "published checkpoint",
-            || matches!(vault.get(&key), Ok(Some(Record::Open(cp))) if cp.cursor == split as u64 && cp.progress() < 0),
-        );
+        wait_until("published checkpoint", || {
+            assert!(
+                !receiver.is_finished(),
+                "receiver stopped before publication: {}",
+                hub.view().status
+            );
+            matches!(vault.get(&key).unwrap(), Some(Record::Open(cp))
+                if cp.cursor == split as u64 && cp.progress() < 0)
+        });
         fs::rename(dir.path().join("Resume-v1"), dir.path().join("unavailable")).unwrap();
         link.wire.write_all(&bytes[split..]).unwrap();
         link.wire.flush().unwrap();
-        assert!(receiver.join().unwrap().is_err());
+        let error = receiver.join().unwrap().unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound, "{error}");
     });
-    assert!(hub.shared.inbox.join("Luma.png").is_file());
-    assert!(hub.poll_notice(|_| false).contains("接收中断"));
+    assert_eq!(
+        fs::read(hub.shared.inbox.join("Luma.png")).unwrap(),
+        [1; 32]
+    );
+    let state = hub.poll(|_| false);
+    assert!(state.notice.contains("接收中断"));
+    assert!(state.arrivals.is_empty());
 }
 
 #[test]

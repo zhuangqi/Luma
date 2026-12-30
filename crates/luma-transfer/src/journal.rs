@@ -275,7 +275,7 @@ impl Vault {
     }
     pub fn cancel(&self, key: &Key, inbox: &Path) -> io::Result<()> {
         let _lock = self.gate.lock().unwrap();
-        if let Some(Record::Open(cp)) = self.get(key)? {
+        if let Some(Record::Open(cp)) = self.get_locked(key)? {
             self.store(key, Record::Closed(resume::FAILED))?;
             cp.discard(inbox);
         }
@@ -304,7 +304,7 @@ impl Vault {
         } else if matches!(scope, Scope::Outgoing) {
             return Ok(());
         } else if let Some(key) = parse_key(&name).filter(|k| scope.incoming(&k.0)) {
-            match self.get(&key)? {
+            match self.get_locked(&key)? {
                 Some(Record::Open(cp)) => {
                     self.store(&key, Record::Closed(resume::FAILED))?;
                     cp.discard(inbox)
@@ -316,6 +316,12 @@ impl Vault {
         Ok(())
     }
     pub fn get(&self, key: &Key) -> io::Result<Option<Record>> {
+        // Windows can reject replacement of a checkpoint while a reader
+        // still has the previous file open. Share the writers' gate.
+        let _lock = self.gate.lock().unwrap();
+        self.get_locked(key)
+    }
+    fn get_locked(&self, key: &Key) -> io::Result<Option<Record>> {
         let bytes = match self.open(&incoming(key), RECORD_LIMIT) {
             Ok(d) => d,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),

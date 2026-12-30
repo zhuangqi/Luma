@@ -132,7 +132,7 @@ final class CaptureToolbar: NSView {
     add(.redo, "arrow.uturn.forward", "重做  ⇧⌘Z")
     add(.reset, "viewfinder", "重新框选  N")
     add(.cancel, "xmark", "取消  Esc")
-    add(.finish, nil, "保存并复制路径  ↩", 58)
+    add(.finish, nil, "保存并复制截图  ↩", 58)
     for _ in 0..<3 {
       let v = NSView(frame: CGRect(x: 0, y: 12, width: 1, height: 18))
       v.wantsLayer = true

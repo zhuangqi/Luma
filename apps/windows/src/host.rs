@@ -18,13 +18,21 @@ use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_SINGLE
 use windows_sys::Win32::{
     Foundation::*,
     Graphics::{Dwm::DwmFlush, Gdi::*},
-    System::{Com::*, LibraryLoader::GetModuleHandleW},
-    UI::{Controls::*, HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
+    System::{
+        Com::*,
+        DataExchange::{AddClipboardFormatListener, RemoveClipboardFormatListener},
+        LibraryLoader::GetModuleHandleW,
+    },
+    UI::{
+        Accessibility::*, Controls::*, HiDpi::*, Input::KeyboardAndMouse::*, Shell::*,
+        WindowsAndMessaging::*,
+    },
 };
 
 const TRAY: u32 = WM_APP + 1;
 const PREPARE: usize = 1;
 const EXPIRY: usize = 2;
+const PASTE_TARGET: u32 = WM_APP + 45;
 const MAIN_CLASS: &str = "Luma.Capture.Settings.1";
 const OVERLAY_CLASS: &str = "Luma.Capture.Overlay.1";
 
@@ -32,6 +40,44 @@ thread_local! {
     static APP:RefCell<Option<App>>=const{RefCell::new(None)};
     static THEME_DIRTY:Cell<bool>=const{Cell::new(false)};
     static DROP_DIRTY:Cell<bool>=const{Cell::new(false)};
+    static PASTE_HOST:Cell<HWND>=const{Cell::new(null_mut())};
+}
+
+unsafe extern "system" fn foreground_changed(
+    _: HWINEVENTHOOK,
+    _: u32,
+    _: HWND,
+    _: i32,
+    _: i32,
+    _: u32,
+    _: u32,
+) {
+    let host = PASTE_HOST.get();
+    if !host.is_null() {
+        PostMessageW(host, PASTE_TARGET, 0, 0);
+    }
+}
+
+fn terminal_class(class: &[u8]) -> bool {
+    matches!(
+        class,
+        b"ConsoleWindowClass" | b"CASCADIA_HOSTING_WINDOW_CLASS"
+    )
+}
+
+unsafe fn terminal_in_front() -> bool {
+    let mut class = [0u8; 128];
+    let len = GetClassNameA(
+        GetForegroundWindow(),
+        class.as_mut_ptr(),
+        class.len() as i32,
+    );
+    len > 0 && terminal_class(&class[..len as usize])
+}
+
+struct ActiveShot {
+    saved: SavedShot,
+    as_path: bool,
 }
 
 // A control can also be repainted synchronously from a modal message.
@@ -77,8 +123,9 @@ struct App {
     cleanup: cleanup::Cleanup,
     preparing: bool,
     latest: Option<PathBuf>,
-    tx: mpsc::Sender<Result<luma_core::Saved, String>>,
-    rx: mpsc::Receiver<Result<luma_core::Saved, String>>,
+    clipboard_shot: Option<ActiveShot>,
+    tx: mpsc::Sender<Result<SavedShot, String>>,
+    rx: mpsc::Receiver<Result<SavedShot, String>>,
 }
 impl App {
     fn hwnd(&self) -> HWND {
@@ -232,6 +279,9 @@ impl App {
         );
         SetForegroundWindow(self.overlay);
         SetFocus(self.overlay);
+        if let Some(editor) = &mut self.editor {
+            editor.refresh_pointer(self.overlay);
+        }
         InvalidateRect(self.overlay, null(), 0);
     }
     unsafe fn close_editor(&mut self, save: bool) {
@@ -265,6 +315,25 @@ impl App {
             }
         });
     }
+    unsafe fn update_paste_target(&mut self) {
+        let owner = self.hwnd();
+        let Some(active) = &mut self.clipboard_shot else {
+            return;
+        };
+        let sequence = self.drop_panel.shot_sequence;
+        if !self.settings.config.capture || !current_shot(owner, sequence) {
+            self.clipboard_shot = None;
+            return;
+        }
+        let as_path = terminal_in_front();
+        if active.as_path == as_path {
+            return;
+        }
+        if copy_shot(owner, &active.saved, as_path, Some(sequence)) {
+            self.drop_panel.remember_shot();
+            active.as_path = as_path;
+        }
+    }
     unsafe fn saved(&mut self) {
         let Ok(result) = self.rx.try_recv() else {
             return;
@@ -273,22 +342,30 @@ impl App {
         let quit = std::mem::take(&mut self.quit_after_save);
         match result {
             Ok(saved) => {
-                let copied = copy_path(self.hwnd(), &saved.path);
-                if copied {
+                let as_path = terminal_in_front();
+                let copied = copy_shot(self.hwnd(), &saved, as_path, None);
+                let tracked = saved.tracked;
+                self.latest = Some(saved.path.clone());
+                self.clipboard_shot = None;
+                let text = if copied {
                     self.drop_panel.remember_shot();
-                }
-                self.latest = Some(saved.path);
-                let text = if !copied {
-                    "已保存。剪贴板暂不可用，可从托盘菜单重新复制。"
-                } else if !saved.tracked {
-                    "已复制路径。这张截图未能登记，将自动保留。"
+                    self.clipboard_shot = Some(ActiveShot { saved, as_path });
+                    "已复制截图，在终端粘贴路径，其他窗口粘贴图片。"
                 } else {
-                    "已复制文件路径，按 Ctrl+V 粘贴。"
+                    self.drop_panel.shot_sequence = 0;
+                    "已保存。剪贴板暂不可用，可从托盘菜单复制路径。"
                 };
-                self.tray(NIM_MODIFY, Some(text));
+                if tracked {
+                    self.tray(NIM_MODIFY, Some(text));
+                } else {
+                    self.tray(
+                        NIM_MODIFY,
+                        Some(&format!("{text}这张截图未能登记，将自动保留。")),
+                    );
+                }
                 if quit {
                     self.command(QUIT as usize);
-                } else if saved.tracked {
+                } else if tracked {
                     self.cleanup
                         .schedule(self.hwnd(), self.settings.config.ttl());
                 }
@@ -316,6 +393,9 @@ impl App {
             }
             APPLY => match self.settings.apply(&self.lib) {
                 Ok(true) => {
+                    if !self.settings.config.capture {
+                        self.clipboard_shot = None;
+                    }
                     if let Err(e) = self.drop_panel.configure(&self.settings) {
                         message(self.hwnd(), &e.to_string());
                     }
@@ -339,6 +419,7 @@ impl App {
                     if !path.is_file() || !copy_path(self.hwnd(), path) {
                         message(self.hwnd(), "文件已移动或剪贴板不可用。");
                     } else {
+                        self.clipboard_shot = None;
                         self.drop_panel.remember_shot();
                     }
                 }
@@ -392,6 +473,7 @@ impl App {
                     | WM_LBUTTONUP
                     | WM_RBUTTONDOWN
                     | WM_MOUSEMOVE
+                    | WM_MOUSELEAVE
                     | WM_LBUTTONDBLCLK
                     | WM_KEYDOWN
                     | WM_SYSKEYDOWN
@@ -416,6 +498,7 @@ impl App {
             return None;
         }
         match msg {
+            PASTE_TARGET | WM_CLIPBOARDUPDATE => self.update_paste_target(),
             COLORS_CHANGED => {}
             WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC | WM_CTLCOLORLISTBOX | WM_CTLCOLORBTN
             | WM_NOTIFY => return self.settings.control_message(msg, w, l, self.theme.colors),
@@ -646,6 +729,7 @@ unsafe fn init(instance: HINSTANCE, lib: Library) -> Option<App> {
         cleanup: cleanup::Cleanup::default(),
         preparing: false,
         latest: None,
+        clipboard_shot: None,
         tx,
         rx,
     })
@@ -680,6 +764,17 @@ pub unsafe fn run() {
         app.notifications = Notifications::connect(h);
         let show = !app.tray(NIM_ADD, None) || (app.settings.show_on_launch && !activated);
         APP.with(|slot| *slot.borrow_mut() = Some(app));
+        PASTE_HOST.set(h);
+        AddClipboardFormatListener(h);
+        let foreground_hook = SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_FOREGROUND,
+            null_mut(),
+            Some(foreground_changed),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        );
         if show {
             PostMessageW(h, WM_COMMAND, SETTINGS as usize, 0);
         }
@@ -695,6 +790,11 @@ pub unsafe fn run() {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+        if !foreground_hook.is_null() {
+            UnhookWinEvent(foreground_hook);
+        }
+        RemoveClipboardFormatListener(h);
+        PASTE_HOST.set(null_mut());
         APP.with(|slot| {
             if let Some(mut app) = slot.borrow_mut().take() {
                 app.drop_panel.stop();

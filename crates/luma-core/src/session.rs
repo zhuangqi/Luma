@@ -65,6 +65,7 @@ pub enum Mode {
 #[derive(Clone, Copy)]
 enum Gesture {
     Idle,
+    PendingWindow(Point, Rect),
     Select(Point, Rect),
     Move(Point, Rect),
     Resize(Point, Rect, u8),
@@ -81,6 +82,7 @@ pub const DRAW: u8 = 32;
 pub struct Session {
     bounds: Rect,
     scale: f64,
+    windows: Vec<Rect>,
     pub area: Rect,
     pub strokes: Vec<Stroke>,
     redo: Vec<Stroke>,
@@ -95,6 +97,7 @@ impl Session {
         Self {
             bounds: Rect { x: 0., y: 0., w, h },
             scale,
+            windows: Vec::new(),
             area: Rect::default(),
             strokes: Vec::new(),
             redo: Vec::new(),
@@ -122,6 +125,39 @@ impl Session {
     }
     pub fn can_redo(&self) -> bool {
         !self.redo.is_empty()
+    }
+    /// Front to back, in source pixels for this one frozen display. Resetting
+    /// the selection keeps this snapshot. Never consult live windows during a drag.
+    pub fn set_window_rects(&mut self, mut windows: Vec<Rect>) {
+        windows.retain_mut(|rect| {
+            let (right, bottom) = (rect.right(), rect.bottom());
+            if !rect.x.is_finite()
+                || !rect.y.is_finite()
+                || !right.is_finite()
+                || !bottom.is_finite()
+            {
+                return false;
+            }
+            rect.x = rect.x.round().max(0.);
+            rect.y = rect.y.round().max(0.);
+            rect.w = right.round().min(self.bounds.w) - rect.x;
+            rect.h = bottom.round().min(self.bounds.h) - rect.y;
+            rect.valid()
+        });
+        self.windows = windows;
+    }
+    /// Preview never changes area, enables tools, or creates history. Use
+    /// half-open edges so adjacent windows don't share a column or row.
+    pub fn window_preview(&self, p: Point) -> Option<Rect> {
+        match self.gesture {
+            Gesture::PendingWindow(_, rect) => Some(rect),
+            Gesture::Idle if !self.area.valid() && self.mode == Mode::Select => self
+                .windows
+                .iter()
+                .copied()
+                .find(|r| p.x >= r.x && p.x < r.right() && p.y >= r.y && p.y < r.bottom()),
+            _ => None,
+        }
     }
     /// During a move, both hosts translate the preview as a whole. The
     /// underlying points (including redo history) change once on release.
@@ -184,6 +220,10 @@ impl Session {
         if !self.idle() {
             return;
         }
+        if let Some(rect) = self.window_preview(p) {
+            self.gesture = Gesture::PendingWindow(p, rect);
+            return;
+        }
         let p = self.bounds.bound(p);
         let a = self.area;
         self.gesture = match self.hit(p) {
@@ -209,9 +249,16 @@ impl Session {
         }
     }
     pub fn drag(&mut self, p: Point) {
+        if let Gesture::PendingWindow(origin, _) = self.gesture {
+            // Once past the click tolerance, even a drag back to the origin
+            // must stay manual. Check before clamping at the display edge.
+            if (p.x - origin.x).abs().max((p.y - origin.y).abs()) > 3. * self.scale {
+                self.gesture = Gesture::Select(origin, self.area);
+            }
+        }
         let p = self.bounds.bound(p);
         match self.gesture {
-            Gesture::Idle => {}
+            Gesture::Idle | Gesture::PendingWindow(..) => {}
             Gesture::Select(origin, _) => {
                 let mut rect = Rect::from_corners(origin, p);
                 rect.x = rect.x.round();
@@ -268,13 +315,13 @@ impl Session {
     }
     pub fn up(&mut self, p: Point) {
         self.drag(p);
-        if let Gesture::Select(_, old) = self.gesture {
-            if !self.area.valid() {
-                self.area = old;
+        if let Gesture::PendingWindow(_, rect) = self.gesture {
+            self.commit_selection(rect);
+        } else if let Gesture::Select(_, old) = self.gesture {
+            if self.area.valid() {
+                self.commit_selection(self.area);
             } else {
-                self.strokes.clear();
-                self.redo.clear();
-                self.mode = Mode::Rectangle;
+                self.area = old;
             }
         } else if matches!(self.gesture, Gesture::Move(..)) {
             let delta = self.preview_offset();
@@ -296,6 +343,12 @@ impl Session {
         }
         self.gesture = Gesture::Idle;
     }
+    fn commit_selection(&mut self, rect: Rect) {
+        self.area = rect;
+        self.strokes.clear();
+        self.redo.clear();
+        self.mode = Mode::Rectangle;
+    }
 }
 
 #[cfg(test)]
@@ -309,6 +362,88 @@ mod tests {
         s.down(p(600., 400.));
         s.up(p(100., 100.));
         s
+    }
+    #[test]
+    fn window_preview_clips_and_picks_the_frontmost_pixel() {
+        let mut s = Session::new(640., 480., 1.);
+        let front = Rect::from_corners(p(-50., 12.7), p(100.2, 80.4));
+        let back = Rect::from_corners(p(30., 0.), p(740., 500.));
+        s.set_window_rects(vec![
+            Rect {
+                w: f64::INFINITY,
+                ..back
+            },
+            Rect {
+                x: f64::NAN,
+                ..back
+            },
+            Rect { w: 1., ..back },
+            Rect { x: -800., ..back },
+            front,
+            back,
+        ]);
+        let clipped = Rect::from_corners(p(0., 13.), p(100., 80.));
+        let lower = Rect::from_corners(p(30., 0.), p(640., 480.));
+        assert_eq!(s.window_preview(p(0., 13.)), Some(clipped));
+        assert_eq!(s.window_preview(p(30., 79.)), Some(clipped));
+        assert_eq!(s.window_preview(p(100., 79.)), Some(lower));
+        assert_eq!(s.window_preview(p(99., 80.)), Some(lower));
+        assert_eq!(s.window_preview(p(640., 200.)), None);
+        assert_eq!(s.window_preview(p(30., 480.)), None);
+        assert_eq!(s.window_preview(p(20., 12.)), None);
+        assert_eq!(s.hit(p(50., 50.)), 0);
+        assert!(!s.area.valid());
+        assert!(s.idle());
+    }
+    #[test]
+    fn click_locks_on_press_and_only_commits_on_release() {
+        let mut s = Session::new(640., 480., 2.);
+        let left = Rect::from_corners(p(10., 10.), p(100., 400.));
+        let right = Rect::from_corners(p(100., 10.), p(450., 400.));
+        s.set_window_rects(vec![left, right]);
+        assert_eq!(s.window_preview(p(170., 100.)), Some(right));
+        s.down(p(98., 100.));
+        s.drag(p(104., 102.));
+        assert!(!s.idle());
+        assert!(!s.area.valid());
+        assert_eq!(s.window_preview(p(104., 102.)), Some(left));
+        s.up(p(104., 102.));
+        assert_eq!(s.area, left);
+        assert_eq!(s.mode, Mode::Rectangle);
+        assert!(s.idle());
+        assert_eq!(s.window_preview(p(170., 100.)), None);
+        s.down(p(40., 20.));
+        s.up(p(80., 100.));
+        s.undo();
+        s.mode = Mode::Select;
+        s.down(p(170., 100.));
+        s.up(p(170., 100.));
+        assert_eq!(s.area, left);
+        assert!(s.can_redo());
+        s.clear();
+        assert_eq!(s.window_preview(p(170., 100.)), Some(right));
+        s.all();
+        assert_eq!(s.window_preview(p(170., 100.)), None);
+    }
+    #[test]
+    fn manual_drag_wins_even_on_release_or_after_returning_to_origin() {
+        for scale in [1., 1.25, 1.5, 1.75, 2.] {
+            let mut s = Session::new(640., 480., scale);
+            s.set_window_rects(vec![Rect::from_corners(p(60., 60.), p(500., 400.))]);
+            let origin = p(200., 240.);
+            s.down(origin);
+            s.up(p(30., 40.));
+            assert_eq!(s.area, Rect::from_corners(origin, p(30., 40.)));
+            s.clear();
+            s.down(origin);
+            s.drag(p(200. + 3. * scale + 0.1, 240.));
+            assert_eq!(s.window_preview(origin), None);
+            s.up(origin);
+            assert!(!s.area.valid());
+            s.down(p(30., 30.));
+            s.up(p(32., 32.));
+            assert_eq!(s.area, Rect::from_corners(p(30., 30.), p(32., 32.)));
+        }
     }
     #[test]
     fn reverse_drag_and_bounds() {

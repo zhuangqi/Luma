@@ -85,18 +85,25 @@ final class CanvasModel {
   let image: CGImage
   let sx: CGFloat
   let sy: CGFloat
-  init(_ image: CGImage, size: CGSize) {
+  init(_ image: CGImage, size: CGSize, windowRects: [LumaRect] = []) {
     self.image = image
     sx = CGFloat(image.width) / size.width
     sy = CGFloat(image.height) / size.height
     raw = luma_new(Double(image.width), Double(image.height), sx)
+    windowRects.withUnsafeBufferPointer {
+      luma_set_window_rects(raw, $0.baseAddress, $0.count)
+    }
   }
   deinit { luma_free(raw) }
   var state: LumaState { luma_state(raw) }
   func pixel(_ p: CGPoint) -> LumaPoint { LumaPoint(x: p.x * sx, y: p.y * sy) }
-  var selection: CGRect {
-    let a = state.area
+  private func viewRect(_ a: LumaRect) -> CGRect {
     return CGRect(x: a.x / sx, y: a.y / sy, width: a.w / sx, height: a.h / sy)
+  }
+  var selection: CGRect { viewRect(state.area) }
+  func windowPreview(at point: CGPoint) -> CGRect? {
+    let a = luma_window_preview(raw, pixel(point))
+    return a.valid ? viewRect(a) : nil
   }
   func snapshot() -> Snapshot? {
     let s = state
@@ -191,6 +198,10 @@ struct Library {
         } catch { return 0 }
       }
     }
+  }
+  static func copyScreenshot(_ png: Data, to board: NSPasteboard = .general) -> Bool {
+    board.clearContents()
+    return board.setData(png, forType: .png)
   }
   @discardableResult static func copyPath(_ url: URL, to board: NSPasteboard = .general) -> Bool {
     board.clearContents()

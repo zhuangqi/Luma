@@ -40,6 +40,19 @@ pub unsafe extern "C" fn luma_free(s: *mut Session) {
     }
 }
 #[no_mangle]
+pub unsafe extern "C" fn luma_set_window_rects(s: &mut Session, rects: *const Rect, count: usize) {
+    let windows = if count == 0 || rects.is_null() {
+        Vec::new()
+    } else {
+        std::slice::from_raw_parts(rects, count).to_vec()
+    };
+    s.set_window_rects(windows);
+}
+#[no_mangle]
+pub extern "C" fn luma_window_preview(s: &Session, p: Point) -> Rect {
+    s.window_preview(p).unwrap_or_default()
+}
+#[no_mangle]
 pub extern "C" fn luma_state(s: &Session) -> State {
     State {
         area: s.area,
@@ -187,13 +200,15 @@ fn returned(s: String) -> *mut c_char {
     CString::new(s).map_or(std::ptr::null_mut(), CString::into_raw)
 }
 #[no_mangle]
+// An extern "C" fn pointer does not implement Rust's Fn() on our minimum toolchain.
+#[allow(clippy::redundant_closure)]
 pub unsafe extern "C" fn luma_drop_new(
     dir: *const c_char,
     inbox: *const c_char,
     wake: extern "C" fn(),
 ) -> *mut Hub {
     let path = |s| std::path::PathBuf::from(CStr::from_ptr(s).to_string_lossy().as_ref());
-    Box::into_raw(Box::new(Hub::start(path(dir), path(inbox), wake)))
+    Box::into_raw(Box::new(Hub::start(path(dir), path(inbox), move || wake())))
 }
 #[no_mangle]
 pub unsafe extern "C" fn luma_drop_free(h: *mut Hub) {
@@ -318,6 +333,25 @@ pub unsafe extern "C" fn luma_drop_bitmap(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_list_is_copied_and_empty_input_is_allowed() {
+        let mut s = Session::new(400., 300., 2.);
+        let p = Point::new(32., 40.);
+        let rect = Rect::from_corners(p, Point::new(200., 240.));
+        {
+            let windows = [rect];
+            unsafe { luma_set_window_rects(&mut s, windows.as_ptr(), windows.len()) };
+        }
+        assert_eq!(luma_window_preview(&s, p), rect);
+        assert!(!luma_state(&s).area.valid());
+        luma_down(&mut s, p);
+        luma_up(&mut s, p);
+        assert_eq!(luma_state(&s).area, rect);
+        luma_clear(&mut s);
+        unsafe { luma_set_window_rects(&mut s, std::ptr::null(), 0) };
+        assert!(!luma_window_preview(&s, p).valid());
+    }
 
     #[test]
     fn bitmap_encoder_borrows_input_and_returns_owned_png() {

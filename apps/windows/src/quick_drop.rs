@@ -47,7 +47,12 @@ unsafe fn drop_paths(h: HDROP) -> Vec<PathBuf> {
     }
     paths
 }
-unsafe fn clipboard(h: HWND) -> Option<Payload> {
+unsafe fn clipboard(
+    h: HWND,
+    owner: HWND,
+    shot_sequence: u32,
+    latest: Option<&Path>,
+) -> Option<Payload> {
     if OpenClipboard(h) == 0 {
         return None;
     }
@@ -64,12 +69,25 @@ unsafe fn clipboard(h: HWND) -> Option<Payload> {
     if !files.is_null() {
         return Some(Payload::Paths(drop_paths(files)));
     }
+    let shot = latest.filter(|_| current_shot(owner, shot_sequence));
+    if let Some(path) = shot {
+        if IsClipboardFormatAvailable(CF_UNICODETEXT) == 0 && path.is_file() {
+            return Some(Payload::Paths(vec![path.to_owned()]));
+        }
+    }
+    clipboard_payload(shot, |format| GetClipboardData(format))
+}
+
+pub(super) unsafe fn clipboard_payload(
+    shot: Option<&Path>,
+    get: impl Fn(u32) -> HANDLE,
+) -> Option<Payload> {
     let png = RegisterClipboardFormatW(wide("PNG").as_ptr());
-    for format in [png, 8, 13] {
+    for format in [png, CF_DIB, CF_UNICODETEXT] {
         if format == 0 {
             continue;
         }
-        let data = GetClipboardData(format);
+        let data = get(format);
         if data.is_null() {
             continue;
         }
@@ -82,7 +100,7 @@ unsafe fn clipboard(h: HWND) -> Option<Payload> {
             return None;
         }
         let bytes = std::slice::from_raw_parts(ptr.cast::<u8>(), len);
-        let payload = if format == 13 {
+        let payload = if format == CF_UNICODETEXT {
             let s = std::slice::from_raw_parts(ptr.cast::<u16>(), len / 2);
             let end = s.iter().position(|&c| c == 0).unwrap_or(s.len());
             (end <= MAX_TEXT).then(|| Payload::Text(String::from_utf16_lossy(&s[..end])))
@@ -92,6 +110,11 @@ unsafe fn clipboard(h: HWND) -> Option<Payload> {
             Some(Payload::bitmap(bytes.to_vec(), crate::dib::png))
         };
         GlobalUnlock(data);
+        if let (Some(Payload::Text(text)), Some(path)) = (&payload, shot) {
+            if path == Path::new(text) {
+                return Some(Payload::Paths(vec![path.to_owned()]));
+            }
+        }
         return payload;
     }
     None
@@ -143,7 +166,7 @@ pub struct DropPanel {
     hot: Option<Hit>,
     focus: Option<Hit>,
     pressed: Option<Press>,
-    shot_sequence: u32,
+    pub shot_sequence: u32,
     watching: bool,
     pub hwnd: HWND,
     owner: HWND,
@@ -545,16 +568,8 @@ impl DropPanel {
         if self.state.token != 0 {
             return Err(io::Error::other("请先完成设备配对"));
         }
-        let payload =
-            clipboard(self.hwnd).ok_or_else(|| io::Error::other("请复制文件、图片或文本"))?;
-        if let (Payload::Text(t), Some(p)) = (&payload, latest) {
-            if self.shot_sequence != 0
-                && self.shot_sequence == GetClipboardSequenceNumber()
-                && p == Path::new(t)
-            {
-                return self.send(Payload::Paths(vec![p.to_owned()]));
-            }
-        }
+        let payload = clipboard(self.hwnd, self.owner, self.shot_sequence, latest)
+            .ok_or_else(|| io::Error::other("请复制文件、图片或文本"))?;
         self.send(payload)
     }
     unsafe fn choose_file(&self) -> io::Result<()> {

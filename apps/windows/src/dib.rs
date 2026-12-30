@@ -1,6 +1,27 @@
-//! Decode the uncompressed CF_DIB clipboard layout without passing unchecked
+//! Read and write the uncompressed CF_DIB clipboard layout without passing unchecked
 //! dimensions or pointers to GDI. The worker encodes the resulting RGB as PNG.
 use std::io;
+
+// A BITMAPINFOHEADER followed by bottom-up BGR rows aligned to four bytes.
+pub fn from_rgb(rgb: &[u8], w: u32, h: u32) -> Vec<u8> {
+    let row = w as usize * 3;
+    let stride = (row + 3) & !3;
+    let mut dib = vec![0; 40 + stride * h as usize];
+    dib[0] = 40;
+    dib[4..8].copy_from_slice(&w.to_le_bytes());
+    dib[8..12].copy_from_slice(&h.to_le_bytes());
+    dib[12] = 1;
+    dib[14] = 24;
+    for (src, dst) in rgb
+        .rchunks_exact(row)
+        .zip(dib[40..].chunks_exact_mut(stride))
+    {
+        for (rgb, bgr) in src.chunks_exact(3).zip(dst.chunks_exact_mut(3)) {
+            bgr.copy_from_slice(&[rgb[2], rgb[1], rgb[0]]);
+        }
+    }
+    dib
+}
 fn pixels(data: &[u8]) -> io::Result<(u32, u32, Vec<u8>)> {
     let invalid = || io::Error::other("不支持的剪贴板图片格式");
     if data.len() < 40 {
@@ -55,6 +76,13 @@ pub fn png(data: &[u8]) -> io::Result<Vec<u8>> {
         writer.finish().map_err(io::Error::other)?;
     }
     Ok(output)
+}
+#[test]
+fn screenshot_roundtrip_preserves_rgb_and_row_padding() {
+    for w in 1..=4 {
+        let rgb: Vec<u8> = (0..w * 3 * 2).map(|x| x as u8).collect();
+        assert_eq!(pixels(&from_rgb(&rgb, w, 2)).unwrap(), (w, 2, rgb));
+    }
 }
 #[test]
 fn clipboard_orientation_and_padding() {
