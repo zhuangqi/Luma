@@ -58,6 +58,7 @@ final class CaptureView: NSView {
   private let cropMask = CAShapeLayer()
   private let hint = NSTextField(labelWithString: "")
   let toolbar: CaptureToolbar
+  let toolbarTip = CaptureToolTip(frame: .zero)
   private var marks: [CAShapeLayer] = []
   private var toolbarHidden = false
   private var dragHit: UInt8 = 0
@@ -120,6 +121,7 @@ final class CaptureView: NSView {
     hint.isSelectable = false
     addSubview(hint)
     addSubview(toolbar)
+    addSubview(toolbarTip)
     toolbar.onAction = { [weak self] in self?.action($0) }
     // Other displays must receive hover events without becoming the key window.
     addTrackingArea(NSTrackingArea(
@@ -208,11 +210,24 @@ final class CaptureView: NSView {
     pointer = point
     refresh(hoverOnly: true)
   }
+  private func updateToolTip() {
+    let point = toolbar.isHidden || mouseIsDown ? nil : pointer
+    guard let button = toolbar.updateHover(at: point), let text = button.accessibilityLabel() else {
+      toolbarTip.isHidden = true
+      return
+    }
+    let bar = toolbar.frame
+    toolbarTip.show(text, center: bar.minX + button.frame.midX, bar: bar, in: bounds,
+      below: bar.minY >= model.selection.maxY)
+  }
   func refresh(hoverOnly: Bool = false) {
     let s = model.state
     let exists = s.area.valid
     let preview = exists ? nil : pointer.flatMap { model.windowPreview(at: $0) }
-    if hoverOnly && preview == windowPreview { return }
+    if hoverOnly && preview == windowPreview {
+      if !toolbar.isHidden { updateToolTip() }
+      return
+    }
     windowPreview = preview
     // Only the shade and outline follow a candidate. Handles, annotations, the
     // toolbar and export continue to use the committed selection.
@@ -276,6 +291,7 @@ final class CaptureView: NSView {
       toolbar.setFrameOrigin(CGPoint(x: round(x), y: max(8, round(y))))
       if toolbar.frame.intersects(hint.frame) { hint.isHidden = true }
     }
+    updateToolTip()
     CATransaction.commit()
     if !hoverOnly && s.idle != 0 {
       updatePenCursor(s)
@@ -431,8 +447,7 @@ final class CaptureView: NSView {
     // The canvas already has a crosshair. A preview has no handles or tools.
     if windowPreview != nil { return }
     if !toolbar.isHidden && toolbar.frame.contains(p) {
-      let button = toolbar.hitTest(p) as? NSButton
-      (button?.isEnabled == true ? NSCursor.pointingHand : .arrow).set()
+      toolbar.hoverCursor.set()
       return
     }
     switch luma_hit(model.raw, model.pixel(p)) {

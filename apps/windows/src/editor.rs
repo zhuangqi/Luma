@@ -13,7 +13,14 @@ use windows_sys::Win32::{
     UI::{Controls::WM_MOUSELEAVE, HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
 
-const COLORS: [u32; 6] = [0xff514c, 0xffcd31, 0x26d990, 0x3095ff, 0xffffff, 0x172032];
+const COLORS: [(u32, &str); 6] = [
+    (0xff514c, "红色"),
+    (0xffcd31, "黄色"),
+    (0x26d990, "绿色"),
+    (0x3095ff, "蓝色"),
+    (0xffffff, "白色"),
+    (0x172032, "黑色"),
+];
 const WIDTHS: [f64; 4] = [1.5, 3., 6., 10.];
 #[derive(Debug, PartialEq, Clone, Copy)]
 enum Tool {
@@ -171,9 +178,7 @@ impl Editor {
     unsafe fn hover(&mut self, hwnd: HWND, cursor: Option<Point>) {
         if !self.drag {
             let button = cursor.and_then(|p| self.button_at(p));
-            let hovered = button.filter(|t| {
-                matches!(t, Tool::Width(_)) || icons::ACTIONS.iter().any(|(action, _)| action == t)
-            });
+            let hovered = button.filter(|t| *t != Tool::Divider);
             if hovered != self.hovered {
                 if self.hovered.is_none() {
                     self.track_leave(hwnd);
@@ -263,10 +268,10 @@ impl Editor {
             (Tool::Pen, 50, "画笔"),
         ]);
         if s.mode != Mode::Select {
-            for rgb in COLORS {
+            for (rgb, _) in COLORS {
                 items.push((Tool::Color(rgb), 24, ""));
             }
-            if !COLORS.contains(&self.colors.ink) {
+            if !COLORS.iter().any(|&(rgb, _)| rgb == self.colors.ink) {
                 items.push((Tool::Color(self.colors.ink), 24, ""));
             }
             items.push((Tool::Divider, 11, ""));
@@ -554,11 +559,18 @@ impl Editor {
                     rounded(dc, rect(mid - q, cy - q, q * 2, q * 2), 0xf5f6fb, q);
                     if hovered {
                         let pixels = (WIDTHS[i] * self.scale * 1000.).round() / 1000.;
-                        self.paint_tip(dc, bar, mid, &format!("{pixels} px"));
+                        self.paint_tip(dc, bar, mid, &format!("笔画粗细 {pixels} px"));
                     }
                     continue;
                 }
                 if let Tool::Color(rgb) = t {
+                    if hovered {
+                        let name = COLORS
+                            .iter()
+                            .find(|&&(color, _)| color == rgb)
+                            .map_or("自定义标注色", |&(_, name)| name);
+                        tip = Some((mid, name));
+                    }
                     if rgb == s.rgb {
                         let q = self.px(10);
                         rounded(dc, rect(mid - q, cy - q, q * 2, q * 2), 0xf5f6fb, q);
@@ -576,6 +588,15 @@ impl Editor {
                     }
                     rounded(dc, rect(mid - q, cy - q, q * 2, q * 2), rgb, q);
                     continue;
+                }
+                if hovered {
+                    let title = match t {
+                        Tool::Select => "移动或调整选区  V",
+                        Tool::Rectangle => "矩形  R",
+                        Tool::Pen => "画笔  B",
+                        _ => text,
+                    };
+                    tip = Some((mid, title));
                 }
                 if (t == Tool::Pen && s.mode == Mode::Pen)
                     || (t == Tool::Rectangle && s.mode == Mode::Rectangle)
@@ -598,10 +619,12 @@ impl Editor {
         let x = (mid - width / 2)
             .min(self.shot.w - width - self.px(5))
             .max(self.px(5));
-        let top = if bar.top >= self.px(36) {
-            bar.top - self.px(33)
-        } else {
+        let below_selection = bar.top >= self.model.area.bottom() as i32;
+        let fits_below = bar.bottom + self.px(39) <= self.shot.h;
+        let top = if bar.top < self.px(36) || (below_selection && fits_below) {
             bar.bottom + self.px(6)
+        } else {
+            bar.top - self.px(33)
         };
         let tip = rect(x, top, width, self.px(27));
         rounded(dc, tip, 0x161922, self.px(6));
@@ -864,21 +887,26 @@ mod tests {
                 assert!(e.icons.get().is_none());
                 e.paint(output.dc, screen);
                 let atlas = e.icons.get().unwrap().as_ref().unwrap().dc;
-                for (action, title) in icons::ACTIONS {
-                    assert!(!title.is_empty());
-                    let (_, r, text) = e.buttons().into_iter().find(|b| b.0 == action).unwrap();
-                    assert!(text.is_empty());
-                    assert_eq!(r.right - r.left, e.px(32));
+                for (action, r, text) in e.buttons() {
+                    if let Some((_, title)) = icons::ACTIONS.iter().find(|(t, _)| *t == action) {
+                        assert!(!title.is_empty());
+                        assert!(text.is_empty());
+                        assert_eq!(r.right - r.left, e.px(32));
+                    }
                     let x = (r.left + r.right) / 2;
                     let y = (r.top + r.bottom) / 2;
                     let pos = (x | (y << 16)) as isize;
                     e.event(hwnd, WM_MOUSEMOVE, 0, pos);
+                    if action == Tool::Divider {
+                        assert!(e.hovered.is_none());
+                        continue;
+                    }
                     assert_eq!(e.hovered, Some(action));
                     let damage = e.hover_damage().unwrap();
                     assert!(damage.bottom - damage.top < h);
                     e.paint(output.dc, damage);
                     assert_eq!(e.icons.get().unwrap().as_ref().unwrap().dc, atlas);
-                    assert_eq!(GetPixel(output.dc, x, r.top - e.px(14)), bgr(0x161922));
+                    assert_eq!(GetPixel(output.dc, x, r.top - e.px(35)), bgr(0x161922));
                     if matches!(action, Tool::Undo | Tool::Redo) {
                         assert_eq!(GetCursor(), LoadCursorW(std::ptr::null_mut(), IDC_ARROW));
                         let peak = (r.top..r.bottom)

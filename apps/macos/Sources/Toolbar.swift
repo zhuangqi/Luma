@@ -10,24 +10,7 @@ private final class ToolButton: NSButton {
   var tool: Tool = .select
   var selected = false { didSet { needsDisplay = true } }
   var hover = false { didSet { needsDisplay = true } }
-  private var hoverArea: NSTrackingArea?
   override var acceptsFirstResponder: Bool { false }
-  override func updateTrackingAreas() {
-    super.updateTrackingAreas()
-    guard hoverArea == nil else { return }
-    let area = NSTrackingArea(
-      rect: .zero, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self)
-    addTrackingArea(area)
-    hoverArea = area
-  }
-  override func mouseEntered(with event: NSEvent) {
-    hover = true
-    (isEnabled ? NSCursor.pointingHand : .arrow).set()
-  }
-  override func mouseExited(with event: NSEvent) {
-    hover = false
-    NSCursor.crosshair.set()
-  }
   override func draw(_ dirtyRect: NSRect) {
     let c = NSGraphicsContext.current!.cgContext
     let mid = CGPoint(x: bounds.midX, y: bounds.midY)
@@ -76,10 +59,59 @@ private final class ToolButton: NSButton {
   }
 }
 
+// Keep tips inside the screen-saver-level capture window, above the frozen image.
+final class CaptureToolTip: NSView {
+  private let label = NSTextField(labelWithString: "")
+  var text: String { label.stringValue }
+
+  override init(frame: NSRect) {
+    super.init(frame: frame)
+    wantsLayer = true
+    layer?.backgroundColor = srgb(0x171a23, alpha: 0.98)
+    layer?.cornerRadius = 7
+    layer?.borderColor = CGColor(gray: 1, alpha: 0.18)
+    layer?.borderWidth = 0.75
+    label.font = .systemFont(ofSize: 12, weight: .medium)
+    label.textColor = .white
+    addSubview(label)
+  }
+  required init?(coder: NSCoder) { fatalError() }
+  override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+  func show(_ title: String, center: CGFloat, bar: CGRect, in bounds: CGRect, below: Bool) {
+    if text != title {
+      label.stringValue = title
+      label.sizeToFit()
+      label.setFrameOrigin(CGPoint(x: 9, y: 5))
+      setFrameSize(NSSize(width: label.frame.width + 18, height: label.frame.height + 10))
+    }
+    let x = min(max(6, center - frame.width / 2), bounds.width - frame.width - 6)
+    let top = bar.minY - frame.height - 6
+    let bottom = bar.maxY + 6
+    let fitsBelow = bottom + frame.height <= bounds.maxY - 6
+    let y = top < 6 || (below && fitsBelow) ? bottom : top
+    setFrameOrigin(CGPoint(x: round(x), y: y))
+    isHidden = false
+  }
+}
+
 final class CaptureToolbar: NSView {
   var onAction: (Tool) -> Void = { _ in }
   private var buttons: [ToolButton] = []
   private var dividers: [NSView] = []
+  private var hovered: ToolButton?
+  var hoverCursor: NSCursor { hovered?.isEnabled == true ? .pointingHand : .arrow }
+
+  func updateHover(at point: CGPoint?) -> NSButton? {
+    let button = point.flatMap { frame.contains($0) ? hitTest($0) as? ToolButton : nil }
+    if hovered !== button {
+      hovered?.hover = false
+      hovered = button
+      button?.hover = true
+    }
+    return button
+  }
+
   override var isFlipped: Bool { true }
   init(inkRGB: UInt32, scale: CGFloat) {
     super.init(frame: .zero)
@@ -101,7 +133,6 @@ final class CaptureToolbar: NSView {
           .withSymbolConfiguration(
             .init(pointSize: 14, weight: .medium).applying(.init(paletteColors: [.white])))
       }
-      button.toolTip = text
       button.setAccessibilityLabel(text)
       button.isBordered = false
       button.target = self
@@ -160,10 +191,7 @@ final class CaptureToolbar: NSView {
       case .translate:
         b.selected = translated
         let label = translated ? "显示原图  ⇧T" : "截图翻译  ⇧T"
-        if b.toolTip != label {
-          b.toolTip = label
-          b.setAccessibilityLabel(label)
-        }
+        if b.accessibilityLabel() != label { b.setAccessibilityLabel(label) }
       case .undo: b.isEnabled = s.count > 0
       case .redo: b.isEnabled = s.redo != 0
       default: break

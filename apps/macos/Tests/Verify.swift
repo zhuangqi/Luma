@@ -657,6 +657,12 @@ private func streamError(_ code: SCStreamError.Code) -> NSError {
       ink: 0xffffff, title: false, centered: true, text: "复制文本")
     let translated = try TranslatedBlock.render([block], on: preview)
     view.showTranslation(translated)
+    guard let toggle = view.toolbar.subviews.first(where: {
+      $0.accessibilityLabel()?.hasPrefix("显示原图") == true
+    }) else { throw Failure("Missing translation toggle") }
+    let toggleRect = toggle.convert(toggle.bounds, to: view)
+    mouse(.mouseMoved, toggleRect.midX, toggleRect.midY)
+    try expect(view.toolbarTip.text == "显示原图  ⇧T", "hover describes the translation toggle")
     key(36)
     guard let translatedShot = clicked else { throw Failure("Missing translated selection") }
     let exported = try translatedShot.rendered()
@@ -664,6 +670,8 @@ private func streamError(_ code: SCStreamError.Code) -> NSError {
     clicked = nil
     requestedTranslation = false
     key(17, [.shift])
+    try expect(view.toolbarTip.text == "截图翻译  ⇧T", "tooltip updates under a stationary cursor")
+    mouse(.mouseMoved, 50, 50)
     key(36)
     try expect(!requestedTranslation && clicked?.translated == nil, "toggle restores source without a request")
     clicked = nil
@@ -724,11 +732,11 @@ private func streamError(_ code: SCStreamError.Code) -> NSError {
   view.action(.color(0xffcd31))
   let tools = view.toolbar.subviews.compactMap { $0 as? NSButton }
   for name in ["撤销", "重做", "重选", "提取文字", "截图翻译", "取消", "完成"] {
-    try expect(tools.contains { $0.image != nil && $0.toolTip?.hasPrefix(name) == true },
+    try expect(tools.contains { $0.image != nil && $0.accessibilityLabel()?.hasPrefix(name) == true },
       "action icon and tooltip for \(name)")
   }
-  guard let undo = tools.first(where: { $0.toolTip?.hasPrefix("撤销") == true }),
-    let redo = tools.first(where: { $0.toolTip?.hasPrefix("重做") == true })
+  guard let undo = tools.first(where: { $0.accessibilityLabel()?.hasPrefix("撤销") == true }),
+    let redo = tools.first(where: { $0.accessibilityLabel()?.hasPrefix("重做") == true })
   else { throw Failure("missing history buttons") }
   // Both arrows cross the center column. Check the rendered symbol, not just isEnabled.
   func arrowBrightness(_ button: NSButton, in image: CGImage) -> UInt32 {
@@ -741,9 +749,23 @@ private func streamError(_ code: SCStreamError.Code) -> NSError {
     try expect(!button.isEnabled && (50...160).contains(arrowBrightness(button, in: selectionImage)),
       "disabled history icons are visible and gray")
   }
-  let widths = tools.filter { $0.toolTip?.hasPrefix("笔画粗细") == true }
+  let widths = tools.filter { $0.accessibilityLabel()?.hasPrefix("笔画粗细") == true }
   try expect(widths.count == 4 && view.model.state.width == 3, "four presets, second selected")
-  try expect(widths[0].toolTip == "笔画粗细 3 px", "width tooltip uses 2x source pixels")
+  try expect(widths[0].accessibilityLabel() == "笔画粗细 3 px", "width tooltip uses 2x source pixels")
+  for button in tools {
+    let rect = button.convert(button.bounds, to: view)
+    mouse(.mouseMoved, rect.midX, rect.midY)
+    let tip = view.toolbarTip
+    try expect(!tip.isHidden && tip.text == button.accessibilityLabel()
+      && view.bounds.contains(tip.frame) && !view.toolbar.frame.intersects(tip.frame),
+      "hover shows a visible, on-screen tooltip for every toolbar button")
+  }
+  try render(view, "test-toolbar-tip")
+  key(48)
+  try expect(view.toolbarTip.isHidden, "hiding toolbar also hides its tooltip")
+  key(48)
+  mouse(.mouseMoved, 300, 150)
+  try expect(view.toolbarTip.isHidden, "leaving toolbar clears tooltip")
   widths[3].performClick(nil)
   key(30)
   try expect(view.model.state.width == 10, "right bracket stops at the thickest width")
@@ -823,6 +845,10 @@ private func streamError(_ code: SCStreamError.Code) -> NSError {
   key(0, [.command])
   try expect(view.model.state.mode == DrawMode.rectangle, "full display defaults to rectangles")
   try expect(view.model.state.area.w == 1440, "reset + full screen")
+  let undoRect = undo.convert(undo.bounds, to: view)
+  mouse(.mouseMoved, undoRect.midX, undoRect.midY)
+  try expect(!view.toolbarTip.isHidden && view.toolbarTip.frame.maxY < view.toolbar.frame.minY,
+    "tooltip moves above the toolbar near the bottom edge")
   var cancelled = false
   view.onCancel = { cancelled = true }
   key(53)
