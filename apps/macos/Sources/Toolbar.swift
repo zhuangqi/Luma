@@ -22,7 +22,7 @@ private final class ToolButton: NSButton {
   }
   override func mouseEntered(with event: NSEvent) {
     hover = true
-    NSCursor.pointingHand.set()
+    (isEnabled ? NSCursor.pointingHand : .arrow).set()
   }
   override func mouseExited(with event: NSEvent) {
     hover = false
@@ -32,8 +32,7 @@ private final class ToolButton: NSButton {
     let c = NSGraphicsContext.current!.cgContext
     let mid = CGPoint(x: bounds.midX, y: bounds.midY)
     c.saveGState()
-    if !isEnabled { c.setAlpha(0.32) }
-    if tool == .finish || selected || (hover && isEnabled) || isHighlighted {
+    if isEnabled && (tool == .finish || selected || hover || isHighlighted) {
       let color: NSColor
       if tool == .finish {
         color = NSColor(srgbRed: 0.12, green: hover ? 0.60 : 0.51, blue: 1, alpha: 1)
@@ -69,7 +68,8 @@ private final class ToolButton: NSButton {
           in: NSRect(
             x: mid.x - size.width / 2, y: mid.y - size.height / 2, width: size.width,
             height: size.height),
-          from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+          from: .zero, operation: .sourceOver, fraction: isEnabled ? 1 : 0.32,
+          respectFlipped: true, hints: nil)
       }
     }
     c.restoreGState()

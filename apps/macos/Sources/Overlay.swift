@@ -431,7 +431,8 @@ final class CaptureView: NSView {
     // The canvas already has a crosshair. A preview has no handles or tools.
     if windowPreview != nil { return }
     if !toolbar.isHidden && toolbar.frame.contains(p) {
-      NSCursor.pointingHand.set()
+      let button = toolbar.hitTest(p) as? NSButton
+      (button?.isEnabled == true ? NSCursor.pointingHand : .arrow).set()
       return
     }
     switch luma_hit(model.raw, model.pixel(p)) {

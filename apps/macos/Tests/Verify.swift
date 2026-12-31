@@ -727,6 +727,20 @@ private func streamError(_ code: SCStreamError.Code) -> NSError {
     try expect(tools.contains { $0.image != nil && $0.toolTip?.hasPrefix(name) == true },
       "action icon and tooltip for \(name)")
   }
+  guard let undo = tools.first(where: { $0.toolTip?.hasPrefix("撤销") == true }),
+    let redo = tools.first(where: { $0.toolTip?.hasPrefix("重做") == true })
+  else { throw Failure("missing history buttons") }
+  // Both arrows cross the center column. Check the rendered symbol, not just isEnabled.
+  func arrowBrightness(_ button: NSButton, in image: CGImage) -> UInt32 {
+    let rect = button.convert(button.bounds, to: view)
+    let x = Int(rect.midX) * factor
+    return (Int(rect.minY) * factor..<Int(rect.maxY) * factor)
+      .map { rgb(image, x: x, y: $0) >> 16 }.max() ?? 0
+  }
+  for button in [undo, redo] {
+    try expect(!button.isEnabled && (50...160).contains(arrowBrightness(button, in: selectionImage)),
+      "disabled history icons are visible and gray")
+  }
   let widths = tools.filter { $0.toolTip?.hasPrefix("笔画粗细") == true }
   try expect(widths.count == 4 && view.model.state.width == 3, "four presets, second selected")
   try expect(widths[0].toolTip == "笔画粗细 3 px", "width tooltip uses 2x source pixels")
@@ -762,11 +776,14 @@ private func streamError(_ code: SCStreamError.Code) -> NSError {
   try expect(view.model.state.count == 2, "mouse brush")
   key(6, [.command])
   try expect(view.model.state.count == 1, "command z")
+  try expect(undo.isEnabled && redo.isEnabled, "both history actions available after undo")
   key(6, [.command, .shift])
   try expect(view.model.state.count == 2, "redo")
   key(15)
   try expect(view.model.state.mode == DrawMode.rectangle, "R restores rectangle mode")
   let overlay = try render(view, "test-overlay")
+  try expect(arrowBrightness(undo, in: overlay) > 190 && arrowBrightness(redo, in: overlay) < 160,
+    "only undo is bright after redoing the last stroke")
   // Views are cached in the display profile. Compare with the original
   // preview and check the exact sRGB values on the exported image below.
   let yellow = rgb(overlay, x: 190 * factor, y: 175 * factor)

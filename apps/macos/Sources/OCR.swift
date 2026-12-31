@@ -5,10 +5,10 @@ import SwiftUI
 
 struct OCRKeyEditor: View {
   @Environment(\.dismiss) private var dismiss
-  @State private var input = ""
-  @State private var source: Int32 = 0
-  @State private var error = ""
-  @State private var removing = false
+  @ViewState private var input = ""
+  @ViewState private var source: Int32 = 0
+  @ViewState private var error = ""
+  @ViewState private var removing = false
   @FocusState private var focused: Bool
 
   private var hint: String {

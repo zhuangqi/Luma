@@ -2,6 +2,10 @@ import AppKit
 import ServiceManagement
 import SwiftUI
 
+// Use the property wrapper directly. The macOS 27 SDK also declares a State
+// macro whose plugin is missing from standalone Command Line Tools.
+typealias ViewState<Value> = SwiftUI.State<Value>
+
 protocol LoginService {
   var status: SMAppService.Status { get }
   func register() throws
@@ -227,7 +231,7 @@ extension View {
 
 struct PreferencesView: View {
   @ObservedObject var model: Preferences
-  @State private var showOCRKey = false
+  @ViewState private var showOCRKey = false
 
   private func group<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
     return VStack(spacing: 0, content: content)

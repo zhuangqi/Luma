@@ -2,6 +2,9 @@ use super::*;
 use std::ptr::null_mut;
 use windows_sys::Win32::Graphics::GdiPlus as gp;
 
+// White at 32% opacity over the toolbar background.
+pub(super) const DISABLED_RGB: u32 = 0x616369;
+
 pub(super) const ACTIONS: [(Tool, &str); 7] = [
     (Tool::Undo, "撤销  Ctrl+Z"),
     (Tool::Redo, "重做  Ctrl+Y"),
@@ -59,7 +62,7 @@ pub(super) unsafe fn strip(size: i32) -> Option<Surface> {
         for i in 0..8 {
             let tool = ACTIONS[if i == 7 { row } else { i }].0;
             if i == 7 {
-                gp::GdipSetPenColor(pen, 0xff757b89);
+                gp::GdipSetPenColor(pen, 0xff000000 | DISABLED_RGB);
             }
             let x = (i as f32 + 0.5) * size as f32 - 0.5;
             let y = (row as f32 + 0.5) * size as f32 - 0.5;

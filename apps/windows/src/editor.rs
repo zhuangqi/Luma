@@ -135,12 +135,20 @@ impl Editor {
         });
         self.hover(hwnd, cursor);
     }
+    fn button_enabled(&self, tool: Tool) -> bool {
+        match tool {
+            Tool::Divider => false,
+            Tool::Undo => self.model.idle() && !self.model.strokes.is_empty(),
+            Tool::Redo => self.model.idle() && self.model.can_redo(),
+            _ => true,
+        }
+    }
     unsafe fn cursor_for(&mut self, p: Point, button: Option<Tool>) -> HCURSOR {
         if let Some(tool) = button {
-            let id = if tool == Tool::Divider {
-                IDC_ARROW
-            } else {
+            let id = if self.button_enabled(tool) {
                 IDC_HAND
+            } else {
+                IDC_ARROW
             };
             return LoadCursorW(std::ptr::null_mut(), id);
         }
@@ -296,13 +304,13 @@ impl Editor {
             .collect()
     }
     fn tool(&mut self, t: Tool) -> Decision {
-        let s = &mut self.model;
         if t == Tool::Cancel {
             return Decision::Close;
         }
-        if self.drag {
+        if self.drag || !self.button_enabled(t) {
             return Decision::Keep;
         }
+        let s = &mut self.model;
         match t {
             Tool::Select => s.mode = Mode::Select,
             Tool::Pen if s.area.valid() => s.mode = Mode::Pen,
@@ -477,8 +485,7 @@ impl Editor {
                 let hovered = self.hovered == Some(t);
                 if text.is_empty() {
                     if let Some(i) = icons::ACTIONS.iter().position(|(action, _)| *action == t) {
-                        let muted = (t == Tool::Undo && s.strokes.is_empty())
-                            || (t == Tool::Redo && !s.can_redo());
+                        let muted = !self.button_enabled(t);
                         let title = if t == Tool::Translate
                             && self.translation.as_ref().is_some_and(|v| v.visible)
                         {
@@ -512,7 +519,7 @@ impl Editor {
                                 &self.font,
                                 title.split_whitespace().next().unwrap_or(""),
                                 r,
-                                0xffffff,
+                                if muted { icons::DISABLED_RGB } else { 0xffffff },
                                 DT_CENTER,
                             );
                         }
@@ -872,6 +879,15 @@ mod tests {
                     e.paint(output.dc, damage);
                     assert_eq!(e.icons.get().unwrap().as_ref().unwrap().dc, atlas);
                     assert_eq!(GetPixel(output.dc, x, r.top - e.px(14)), bgr(0x161922));
+                    if matches!(action, Tool::Undo | Tool::Redo) {
+                        assert_eq!(GetCursor(), LoadCursorW(std::ptr::null_mut(), IDC_ARROW));
+                        let peak = (r.top..r.bottom)
+                            .map(|y| GetPixel(output.dc, x, y) & 255)
+                            .max()
+                            .unwrap();
+                        assert!((50..=120).contains(&peak), "disabled arrow at {scale}x");
+                        assert_eq!(GetPixel(output.dc, x, r.top + e.px(4)), bgr(0x161922));
+                    }
                     if action == Tool::Ocr {
                         if let Some(dir) = std::env::var_os("LUMA_TEST_IMAGES") {
                             let (rgb, w, h) = output.export(e.model.area, &[]).unwrap();
@@ -885,6 +901,20 @@ mod tests {
                 }
                 e.event(hwnd, WM_MOUSELEAVE, 0, 0);
                 assert!(e.hovered.is_none());
+                e.model.down(Point::new(20., 20.));
+                e.model.up(Point::new(60., 60.));
+                for action in [Tool::Undo, Tool::Redo] {
+                    let (_, r, _) = e.buttons().into_iter().find(|b| b.0 == action).unwrap();
+                    let x = (r.left + r.right) / 2;
+                    let y = (r.top + r.bottom) / 2;
+                    let pos = (x | (y << 16)) as isize;
+                    e.event(hwnd, WM_MOUSEMOVE, 0, pos);
+                    assert_eq!(GetCursor(), LoadCursorW(std::ptr::null_mut(), IDC_HAND));
+                    e.paint(output.dc, screen);
+                    assert!((r.top..r.bottom).any(|y| GetPixel(output.dc, x, y) & 255 > 190));
+                    e.event(hwnd, WM_LBUTTONDOWN, 0, pos);
+                    assert_eq!(GetCursor(), LoadCursorW(std::ptr::null_mut(), IDC_ARROW));
+                }
             }
             DestroyWindow(hwnd);
         }
