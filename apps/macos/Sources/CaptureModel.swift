@@ -117,8 +117,9 @@ struct Snapshot: Sendable {
   let image: CGImage
   let area: CGRect
   let strokes: [Ink]
+  var translated: CGImage? = nil
   func rendered() throws -> CGImage {
-    guard let base = image.cropping(to: area) else { throw Failure("无法裁剪选区") }
+    guard let base = translated ?? image.cropping(to: area) else { throw Failure("无法裁剪选区") }
     if strokes.isEmpty { return base }
     let cs =
       base.colorSpace.flatMap { $0.model == .rgb && $0.supportsOutput ? $0 : nil } ?? CGColorSpace(

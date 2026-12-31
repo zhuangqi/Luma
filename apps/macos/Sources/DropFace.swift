@@ -122,11 +122,17 @@ struct DropFace: View {
   private var headline: String {
     if model.hover { return "松开发送到 " + (state.selected?.name ?? "") }
     if state.waiting || state.pending > 0 || state.progress >= 0 { return state.status }
-    if state.selected == nil { return state.peers.isEmpty ? "正在寻找附近的电脑" : "在右上角选择设备配对" }
-    return state.ready ? "拖到这里，松手即发" : "设备已离线"
+    if state.selected == nil {
+      return state.peers.contains(where: { $0.online }) ? "已发现附近的电脑" : "正在寻找附近的电脑"
+    }
+    return state.ready ? "拖到这里，松手即发" : "所选设备已离线"
   }
   private var hint: String {
     if state.waiting { return state.detail }
+    if !state.ready && state.pending == 0 && state.progress < 0 {
+      let online = state.peers.filter { $0.online }.count
+      if online > 0 { return "有 \(online) 台电脑在线，点击右上角选择设备" }
+    }
     if state.status.contains("失败") || state.status.contains("未完成") { return state.status }
     if state.progress >= 0 { return state.detail }
     if state.pending > 0 { return "队列中有 \(state.pending) 个任务" }

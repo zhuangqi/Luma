@@ -1,5 +1,27 @@
 1 ICON "Luma.ico"
 1 24 "Luma.manifest"
+// OCR review. Set localized strings at initialization for both resource compilers.
+201 DIALOGEX 0, 0, 540, 270
+STYLE 0x82CF0040
+CAPTION "Luma"
+FONT 11, "Segoe UI"
+BEGIN
+    CONTROL "", 101, "Edit", 0x50211044, 372, 10, 158, 213
+    CONTROL "Copy", 1, "Button", 0x5001000B, 390, 233, 110, 22
+END
+// API key editor. ES_PASSWORD | ES_AUTOHSCROLL, no existing key in the edit control.
+202 DIALOGEX 0, 0, 292, 111
+STYLE 0x80C808C0
+CAPTION "DeepSeek API Key"
+FONT 9, "Segoe UI"
+BEGIN
+    LTEXT "", 110, 12, 10, 268, 24
+    EDITTEXT 111, 12, 37, 268, 18, 0x508100A0
+    LTEXT "", 112, 12, 60, 268, 14
+    PUSHBUTTON "Remove", 113, 12, 81, 66, 19
+    PUSHBUTTON "Cancel", 2, 160, 81, 56, 19
+    DEFPUSHBUTTON "Save", 1, 224, 81, 56, 19
+END
 1 VERSIONINFO
  FILEVERSION 0,1,0,0
  PRODUCTVERSION 0,1,0,0

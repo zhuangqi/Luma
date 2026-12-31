@@ -86,6 +86,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
   private var preferences: NSWindow?
   private var settingsShortcut: Any?
   private var overlay: [CaptureWindow] = []
+  private var ocrResult: OCRResultWindow?
   private var previousApp: NSRunningApplication?
   private var activity = AppActivity.idle
   private var activation = 0
@@ -195,6 +196,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     if !overlay.isEmpty { dismiss(restoreFocus: false) }
   }
   func windowWillClose(_ n: Notification) {
+    if let result = n.object as? OCRResultWindow, result === ocrResult {
+      result.stopTranslation()
+      ocrResult = nil
+    }
     if let win = n.object as? NSWindow, win === preferences {
       prefs.stopRecording()
       if let settingsShortcut { NSEvent.removeMonitor(settingsShortcut) }
@@ -467,10 +472,27 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
       let window = CaptureWindow(screen: screen, canvas: view)
       view.onCancel = { [weak self] in self?.dismiss() }
       view.onSave = { [weak self] snap in self?.finish(snap, screen: screen) }
+      view.onOCR = { [weak self, weak view] snap, translate in
+        view?.requestOCR(snap, translate: translate) { [weak self] page in
+          guard let self else { return }
+          self.dismiss(restoreFocus: false)
+          let result = self.ocrResult ?? OCRResultWindow(screen: screen)
+          result.append(page)
+          result.delegate = self
+          result.onCopy = { [weak self] in
+            self?.clipboardShot = nil
+            self?.drop.screenshotChange = nil
+          }
+          self.ocrResult = result
+          if result.isMiniaturized { result.deminiaturize(nil) }
+          result.makeKeyAndOrderFront(nil)
+        }
+      }
       view.onActivate = { [weak self, weak view] in
         guard let self else { return }
         for w in self.overlay where w.contentView !== view {
           guard let canvas = w.contentView as? CaptureView else { continue }
+          if let sheet = w.attachedSheet { w.endSheet(sheet, returnCode: .cancel) }
           canvas.hover(at: nil)
           if canvas.model.state.area.valid { canvas.action(.reset) }
         }
@@ -493,6 +515,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let closing = overlay
     overlay.removeAll()
     for w in closing {
+      if let sheet = w.attachedSheet { w.endSheet(sheet, returnCode: .cancel) }
+      (w.contentView as? CaptureView)?.ocrRequest = nil
       w.orderOut(nil)
       w.close()
     }
@@ -503,6 +527,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
     if let previousApp, !previousApp.isTerminated {
       previousApp.activate(options: [])
+    } else if let ocrResult, ocrResult.isVisible, !ocrResult.isMiniaturized {
+      ocrResult.makeKeyAndOrderFront(nil)
     } else {
       NSApp.hide(nil)
     }

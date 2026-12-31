@@ -227,6 +227,7 @@ extension View {
 
 struct PreferencesView: View {
   @ObservedObject var model: Preferences
+  @State private var showOCRKey = false
 
   private func group<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
     return VStack(spacing: 0, content: content)
@@ -435,6 +436,14 @@ struct PreferencesView: View {
         }
         if !model.cleanupNotice.isEmpty { notice(model.cleanupNotice) }
         separator
+        row("text.viewfinder", "提取文字", "T 提取文字，Shift + T 翻译选区") {
+          Button {
+            model.stopRecording()
+            showOCRKey = true
+          } label: { Text("配置 API Key").settingsControl() }
+            .buttonStyle(.plain)
+        }
+        separator
         HStack(spacing: 12) {
           Image(systemName: "doc.on.clipboard").frame(width: 32).accessibilityHidden(true)
           Text("独立终端粘贴路径，其他窗口粘贴图片")
@@ -509,6 +518,7 @@ struct PreferencesView: View {
     } message: { n in
       Text("Luma 创建的截图将在 \(Preferences.period(n))移至废纸篓。此规则也适用于之前保存的截图，已到期的会立即清理。")
     }
+    .sheet(isPresented: $showOCRKey) { OCRKeyEditor() }
     .sheet(isPresented: $model.showCustom) {
       VStack(alignment: .leading, spacing: 16) {
         Text("自定义保留时间").font(.headline)

@@ -510,6 +510,7 @@ impl DropPanel {
         }
         if let Some(h) = &self.hub {
             h.panel(!edge);
+            PostMessageW(self.owner, UPDATE, 0, 0);
         }
         InvalidateRect(self.hwnd, null(), 0);
         Ok(())
@@ -948,20 +949,25 @@ impl DropPanel {
                     DT_CENTER,
                 );
                 let busy = self.state.waiting || self.state.pending > 0 || self.state.progress >= 0;
+                let online = self.state.peers.iter().filter(|p| p.online).count();
                 let headline = if busy {
                     &self.state.status
                 } else if self.ready() {
                     "拖到这里，松手即发"
                 } else if peer.is_some() {
-                    "设备已离线"
-                } else if self.state.peers.is_empty() {
+                    "所选设备已离线"
+                } else if online == 0 {
                     "正在寻找附近的电脑"
                 } else {
-                    "点击选择设备配对"
+                    "已发现附近的电脑"
                 };
                 canvas.label(&bold, headline, r(22, 168, 324, 30), ink, DT_CENTER);
+                let nearby;
                 let hint = if self.state.waiting || self.state.progress >= 0 {
                     &self.state.detail
+                } else if !busy && !self.ready() && online > 0 {
+                    nearby = format!("有 {online} 台电脑在线，点击右上角选择设备");
+                    &nearby
                 } else if self.state.status.contains("失败") || self.state.status.contains("未完成")
                 {
                     &self.state.status

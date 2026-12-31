@@ -9,6 +9,7 @@ name = "Luma"
 path = "src/main.rs"
 
 [target.'cfg(windows)'.dependencies]
+arrayvec = "0.7"
 luma-core = { path = "../../crates/luma-core" }
 png = "0.18"
 windows-core = { version = "0.62", default-features = false }

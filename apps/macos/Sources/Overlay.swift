@@ -35,6 +35,18 @@ final class CaptureView: NSView {
   let model: CanvasModel
   var onCancel: () -> Void = {}
   var onSave: (Snapshot) -> Void = { _ in }
+  var onOCR: (Snapshot, Bool) -> Void = { _, _ in }
+  private let shimmer = SelectionShimmer()
+  private let translatedLayer = CALayer()
+  private var translation: (area: CGRect, image: CGImage)?
+  private var showingTranslation = false
+
+  func showTranslation(_ image: CGImage) {
+    translation = (model.selection, image)
+    showingTranslation = true
+    ocrRequest = nil
+  }
+  var ocrRequest: UUID? { didSet { refresh() } }
   var onActivate: () -> Void = {}
   private let background = CALayer()
   private let shade = CAShapeLayer()
@@ -69,7 +81,7 @@ final class CaptureView: NSView {
     super.init(frame: CGRect(origin: .zero, size: size))
     wantsLayer = true
     layerContentsRedrawPolicy = .onSetNeedsDisplay
-    for item in [background, shade, ink, frameBacking, frameLine, handles] {
+    for item in [background, shade, translatedLayer, ink, frameBacking, frameLine, handles] {
       item.frame = bounds
       layer!.addSublayer(item)
     }
@@ -209,6 +221,13 @@ final class CaptureView: NSView {
     let showOutline = exists || preview != nil
     CATransaction.begin()
     CATransaction.setDisableActions(true)
+    if let translation, translation.area != a {
+      self.translation = nil
+      showingTranslation = false
+    }
+    translatedLayer.frame = a
+    translatedLayer.contents = translation?.image
+    translatedLayer.isHidden = !showingTranslation
     let cutout = CGMutablePath()
     cutout.addRect(bounds)
     if showOutline { cutout.addRect(outline) }
@@ -228,8 +247,12 @@ final class CaptureView: NSView {
       }
     }
     handles.path = dots
+    handles.isHidden = ocrRequest != nil
+    frameBacking.isHidden = ocrRequest != nil
+    frameLine.isHidden = ocrRequest != nil
+    shimmer.update(on: layer, rect: ocrRequest != nil ? a : nil)
     updateMarks(s)
-    hint.isHidden = !exists || toolbarHidden || (s.idle == 0 && dragHit == 32)
+    hint.isHidden = !exists || toolbarHidden || ocrRequest != nil || (s.idle == 0 && dragHit == 32)
     if !hint.isHidden {
       let label = "\(Int(s.area.w)) × \(Int(s.area.h)) px"
       if hint.stringValue != label {
@@ -241,9 +264,9 @@ final class CaptureView: NSView {
       let y = a.minY > 40 ? a.minY - hint.frame.height - 8 : a.minY + 8
       hint.setFrameOrigin(CGPoint(x: max(8, x), y: min(bounds.height - hint.frame.height - 4, y)))
     }
-    toolbar.isHidden = !exists || toolbarHidden || (s.idle == 0 && dragHit != 32)
+    toolbar.isHidden = ocrRequest != nil || !exists || toolbarHidden || (s.idle == 0 && dragHit != 32)
     if !toolbar.isHidden && s.idle != 0 {
-      toolbar.refresh(s)
+      toolbar.refresh(s, translated: showingTranslation)
       let x = max(8, min(a.maxX - toolbar.frame.width, bounds.width - toolbar.frame.width - 8))
       var y = a.maxY + 11
       if y + toolbar.frame.height + 8 > bounds.height {
@@ -262,6 +285,10 @@ final class CaptureView: NSView {
   }
 
   func action(_ tool: Tool) {
+    if ocrRequest != nil {
+      if tool == .cancel || tool == .reset { ocrRequest = nil }
+      if tool != .reset { return }
+    }
     let m = model.raw
     let s = model.state
     if tool == .cancel {
@@ -280,8 +307,19 @@ final class CaptureView: NSView {
     case .reset:
       luma_clear(m)
       toolbarHidden = false
+    case .ocr, .translate:
+      if tool == .translate, translation != nil {
+        showingTranslation.toggle()
+        refresh()
+      } else if let snapshot = model.snapshot() {
+        onOCR(snapshot, tool == .translate)
+      }
+      return
     case .finish:
-      if let result = model.snapshot() { onSave(result) }
+      if var result = model.snapshot() {
+        if showingTranslation { result.translated = translation?.image }
+        onSave(result)
+      }
       return
     case .cancel: return
     }
@@ -289,6 +327,11 @@ final class CaptureView: NSView {
     window?.makeFirstResponder(self)
   }
   func handleKey(_ event: NSEvent) -> Bool {
+    if window?.attachedSheet != nil { return false }
+    if ocrRequest != nil {
+      if event.keyCode == 53 { action(.cancel) }
+      return true
+    }
     let command = event.modifierFlags.contains(.command)
     if command {
       if event.keyCode == 6 {
@@ -317,6 +360,10 @@ final class CaptureView: NSView {
     case 11: action(.pen)
     case 9: action(.select)
     case 15: action(.rectangle)
+    case 17:
+      guard !event.isARepeat, event.modifierFlags.intersection([.control, .option]).isEmpty
+      else { return false }
+      action(event.modifierFlags.contains(.shift) ? .translate : .ocr)
     case 33, 30:  // [ and ]
       let s = model.state
       guard event.modifierFlags.intersection([.shift, .control, .option]).isEmpty,
@@ -338,6 +385,7 @@ final class CaptureView: NSView {
   override func keyDown(with event: NSEvent) { _ = handleKey(event) }
   private func point(_ event: NSEvent) -> CGPoint { convert(event.locationInWindow, from: nil) }
   override func mouseDown(with event: NSEvent) {
+    guard ocrRequest == nil else { return }
     window?.makeKey()
     window?.makeFirstResponder(self)
     onActivate()

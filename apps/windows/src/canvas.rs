@@ -354,6 +354,13 @@ impl Canvas<'_> {
     }
 }
 
+// Release Direct2D before the test thread exits. Leaving it to thread-local
+// teardown can block renderer creation on the next UI test thread.
+#[cfg(test)]
+pub fn reset_for_test() {
+    RENDERER.with(|cache| *cache.borrow_mut() = Backend::Unchecked);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -410,6 +417,7 @@ mod tests {
                 );
                 assert_eq!(GetPixel(frame.dc, 2 + diameter / 2, 2 + diameter / 2), 0);
             }
+            reset_for_test();
         }
     }
 }

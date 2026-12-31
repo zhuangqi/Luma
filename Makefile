@@ -22,7 +22,7 @@ BIN := $(APP)/Contents/MacOS/Luma
 # archive and editing them would otherwise leave it perpetually out of date.
 RUST_SRC := $(shell find crates -name '*.rs' ! -name 'tests.rs' ! -path '*/tests/*')
 SWIFT_SRC := $(wildcard apps/macos/Sources/*.swift)
-SWIFT_FLAGS := -swift-version 5 -target $(ARCH)-apple-macosx14.0 -O -whole-module-optimization -import-objc-header crates/luma-core/include/luma.h
+SWIFT_FLAGS := -swift-version 5 -target $(ARCH)-apple-macosx14.0 -O -whole-module-optimization -import-objc-header crates/luma-core/include/luma.h -framework Security
 .PHONY: all macos run test ui-test core-test transfer-test windows format lint windows-lint
 all: macos
 macos: $(BIN)

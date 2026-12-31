@@ -3,20 +3,22 @@ import AppKit
 enum Tool: Hashable {
   case select, rectangle, pen
   case color(UInt32)
-  case width(Int), undo, redo, reset, cancel, finish
+  case width(Int), undo, redo, reset, ocr, translate, cancel, finish
 }
 
 private final class ToolButton: NSButton {
   var tool: Tool = .select
   var selected = false { didSet { needsDisplay = true } }
   var hover = false { didSet { needsDisplay = true } }
-  var symbol: String?
+  private var hoverArea: NSTrackingArea?
   override var acceptsFirstResponder: Bool { false }
   override func updateTrackingAreas() {
     super.updateTrackingAreas()
-    trackingAreas.forEach(removeTrackingArea)
-    addTrackingArea(
-      NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeAlways], owner: self))
+    guard hoverArea == nil else { return }
+    let area = NSTrackingArea(
+      rect: .zero, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self)
+    addTrackingArea(area)
+    hoverArea = area
   }
   override func mouseEntered(with event: NSEvent) {
     hover = true
@@ -60,20 +62,8 @@ private final class ToolButton: NSButton {
       c.setFillColor(CGColor(gray: 1, alpha: 1))
       let r: CGFloat = [2, 3, 5, 7][i]
       c.fillEllipse(in: CGRect(x: mid.x - r, y: mid.y - r, width: r * 2, height: r * 2))
-    case .finish:
-      let style: [NSAttributedString.Key: Any] = [
-        .font: NSFont.systemFont(ofSize: 13, weight: .semibold), .foregroundColor: NSColor.white,
-      ]
-      let title = "完成" as NSString
-      let size = title.size(withAttributes: style)
-      title.draw(
-        at: CGPoint(x: mid.x - size.width / 2, y: mid.y - size.height / 2), withAttributes: style)
     default:
-      if let symbol,
-        let img = NSImage(systemSymbolName: symbol, accessibilityDescription: toolTip)?
-          .withSymbolConfiguration(
-            .init(pointSize: 14, weight: .medium).applying(.init(paletteColors: [.white])))
-      {
+      if let img = image {
         let size = img.size
         img.draw(
           in: NSRect(
@@ -106,7 +96,11 @@ final class CaptureToolbar: NSView {
     func add(_ tool: Tool, _ icon: String?, _ text: String, _ w: CGFloat = 32) {
       let button = ToolButton(frame: NSRect(x: 0, y: 5, width: w, height: 32))
       button.tool = tool
-      button.symbol = icon
+      if let icon {
+        button.image = NSImage(systemSymbolName: icon, accessibilityDescription: text)?
+          .withSymbolConfiguration(
+            .init(pointSize: 14, weight: .medium).applying(.init(paletteColors: [.white])))
+      }
       button.toolTip = text
       button.setAccessibilityLabel(text)
       button.isBordered = false
@@ -131,9 +125,11 @@ final class CaptureToolbar: NSView {
     }
     add(.undo, "arrow.uturn.backward", "撤销  ⌘Z")
     add(.redo, "arrow.uturn.forward", "重做  ⇧⌘Z")
-    add(.reset, "viewfinder", "重新框选  N")
+    add(.reset, "viewfinder", "重选  N")
+    add(.ocr, "text.viewfinder", "提取文字  T")
+    add(.translate, "character.bubble", "截图翻译  ⇧T")
     add(.cancel, "xmark", "取消  Esc")
-    add(.finish, nil, "保存并复制截图  ↩", 58)
+    add(.finish, "checkmark", "完成 · 保存并复制截图  ↩")
     for _ in 0..<4 {
       let v = NSView(frame: CGRect(x: 0, y: 12, width: 1, height: 18))
       v.wantsLayer = true
@@ -144,7 +140,7 @@ final class CaptureToolbar: NSView {
   }
   required init?(coder: NSCoder) { fatalError() }
   @objc private func pressed(_ button: ToolButton) { onAction(button.tool) }
-  func refresh(_ s: LumaState) {
+  func refresh(_ s: LumaState, translated: Bool = false) {
     var x: CGFloat = 6
     var i = 0
     for divider in dividers { divider.isHidden = true }
@@ -161,6 +157,13 @@ final class CaptureToolbar: NSView {
       case .color(let c):
         b.isHidden = s.mode == DrawMode.select
         b.selected = c == s.rgb
+      case .translate:
+        b.selected = translated
+        let label = translated ? "显示原图  ⇧T" : "截图翻译  ⇧T"
+        if b.toolTip != label {
+          b.toolTip = label
+          b.setAccessibilityLabel(label)
+        }
       case .undo: b.isEnabled = s.count > 0
       case .redo: b.isEnabled = s.redo != 0
       default: break

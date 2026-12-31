@@ -1,4 +1,5 @@
 mod cleanup;
+mod ocr;
 use crate::{
     dispatch::dispatch,
     editor::{Decision, Editor},
@@ -33,7 +34,11 @@ const TRAY: u32 = WM_APP + 1;
 const PREPARE: usize = 1;
 const EXPIRY: usize = 2;
 const PASTE_TARGET: u32 = WM_APP + 45;
+#[cfg(not(test))]
 const MAIN_CLASS: &str = "Luma.Capture.Settings.1";
+// Keep offscreen tests out of the launcher's single-instance lookup.
+#[cfg(test)]
+const MAIN_CLASS: &str = "Luma.Capture.Settings.Test";
 const OVERLAY_CLASS: &str = "Luma.Capture.Overlay.1";
 
 thread_local! {
@@ -242,13 +247,14 @@ impl App {
         }
         let fg = GetForegroundWindow();
         self.previous = if fg == self.hwnd() { null_mut() } else { fg };
-        let visible =
-            IsWindowVisible(self.hwnd()) != 0 || IsWindowVisible(self.drop_panel.hwnd) != 0;
+        let viewer_visible = ocr::hide_for_capture();
+        let visible = viewer_visible
+            || IsWindowVisible(self.hwnd()) != 0
+            || IsWindowVisible(self.drop_panel.hwnd) != 0;
         self.drop_panel.hide();
         ShowWindow(self.hwnd(), SW_HIDE);
-        if visible {
+        if visible && SetTimer(self.hwnd(), PREPARE, 150, None) != 0 {
             self.preparing = true;
-            SetTimer(self.hwnd(), PREPARE, 150, None);
         } else {
             self.freeze();
         }
@@ -256,10 +262,12 @@ impl App {
     unsafe fn freeze(&mut self) {
         self.preparing = false;
         if !self.settings.config.capture {
+            ocr::restore_after_capture();
             return;
         }
         DwmFlush();
         let Some(editor) = Editor::capture(self.settings.config.colors) else {
+            ocr::restore_after_capture();
             message(
                 self.hwnd(),
                 "无法读取当前显示器，请检查是否处于受保护的桌面。",
@@ -291,15 +299,17 @@ impl App {
         if GetCapture() == self.overlay {
             ReleaseCapture();
         }
+        KillTimer(self.overlay, crate::graphics::SHIMMER);
         ShowWindow(self.overlay, SW_HIDE);
-        if !self.previous.is_null() && IsWindow(self.previous) != 0 {
-            SetForegroundWindow(self.previous);
+        ocr::restore_after_capture();
+        let previous = std::mem::replace(&mut self.previous, null_mut());
+        if !previous.is_null() && IsWindow(previous) != 0 {
+            SetForegroundWindow(previous);
         }
         if !save {
             return;
         }
-        let Some((pixels, w, h)) = editor.shot.export(editor.model.area, &editor.model.strokes)
-        else {
+        let Some((pixels, w, h)) = editor.export() else {
             message(self.hwnd(), "无法合成截图。");
             return;
         };
@@ -406,6 +416,7 @@ impl App {
                 Err(e) => message(self.hwnd(), e),
             },
             SETTINGS => self.show(),
+            OCR_KEY if w >> 16 == BN_CLICKED as usize => self.configure_ocr(),
             id @ (BORDER_COLOR | INK_COLOR | RESET_COLORS) if w >> 16 == BN_CLICKED as usize => {
                 self.settings.choose_color(id)
             }
@@ -467,6 +478,14 @@ impl App {
             return Some(1);
         }
         if h == self.overlay {
+            if msg == WM_TIMER && w == crate::graphics::SHIMMER {
+                if let Some(e) = self.editor.as_ref().filter(|e| e.ocr.is_some()) {
+                    let dc = GetDC(h);
+                    e.loading_frame(dc);
+                    ReleaseDC(h, dc);
+                }
+                return Some(0);
+            }
             // The editor sets its cursor on pointer moves and tool changes.
             // Don't reset it to the class crosshair before every mouse move.
             if msg == WM_SETCURSOR && l as u16 == HTCLIENT as u16 && self.editor.is_some() {
@@ -492,6 +511,8 @@ impl App {
                         Decision::Keep => {}
                         Decision::Close => self.close_editor(false),
                         Decision::Save => self.close_editor(true),
+                        Decision::Ocr => self.start_ocr(false),
+                        Decision::Translate => self.start_ocr(true),
                     }
                 }
                 return Some(0);
@@ -595,11 +616,17 @@ unsafe extern "system" fn procedure(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> 
             |app| app.handle(h, msg, w, l),
             |app| {
                 if THEME_DIRTY.replace(false) {
+                    let was_high_contrast = app.theme.colors.high_contrast;
                     app.theme.refresh(app.settings.hwnd, app.drop_panel.hwnd);
+                    if was_high_contrast != app.theme.colors.high_contrast {
+                        app.settings
+                            .sync_hotkey_frames(app.theme.colors.high_contrast);
+                    }
                 }
                 if app.busy {
                     app.saved();
                 }
+                app.poll_ocr();
                 if app
                     .cleanup
                     .poll(app.hwnd(), &app.lib, app.settings.config.ttl())
@@ -711,6 +738,7 @@ unsafe fn init(instance: HINSTANCE, lib: Library) -> Option<App> {
     }
     let theme = SystemTheme::new(h);
     let settings = Settings::new(h, &lib);
+    settings.sync_hotkey_frames(theme.colors.high_contrast);
     let mut drop_panel = DropPanel::new(h, instance, icon, Some(procedure), &lib);
     if let Err(e) = drop_panel.configure(&settings) {
         message(h, &e.to_string())
@@ -786,6 +814,9 @@ pub unsafe fn run() {
         PostMessageW(h, WM_TIMER, EXPIRY, 0);
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            if ocr::dialog_key(&msg) {
+                continue;
+            }
             if IsWindowVisible(h) != 0
                 && (msg.hwnd == h || IsChild(h, msg.hwnd) != 0)
                 && IsDialogMessageW(h, &msg) != 0

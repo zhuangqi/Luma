@@ -42,6 +42,19 @@ fn new_file(p: &Path) -> io::Result<File> {
     opts.open(p)
 }
 
+/// Encode tightly packed RGB8 without writing a file or creating a receipt.
+pub fn encode_png(rgb: &[u8], w: u32, h: u32) -> io::Result<Vec<u8>> {
+    let mut data = Vec::new();
+    let mut encoder = png::Encoder::new(&mut data, w, h);
+    encoder.set_color(png::ColorType::Rgb);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.set_compression(png::Compression::Fast);
+    let mut writer = encoder.write_header().map_err(io::Error::other)?;
+    writer.write_image_data(rgb).map_err(io::Error::other)?;
+    writer.finish().map_err(io::Error::other)?;
+    Ok(data)
+}
+
 #[derive(Debug)]
 pub struct Saved {
     pub path: PathBuf,

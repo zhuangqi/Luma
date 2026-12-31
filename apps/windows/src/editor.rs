@@ -1,5 +1,10 @@
+mod icons;
+mod translation;
+pub use translation::Recognition;
+use translation::Translation;
 mod windows;
 use crate::{graphics::*, settings::Colors};
+use arrayvec::ArrayVec;
 use luma_core::{Mode, Point, Rect, Session, DRAW, MOVE};
 use std::ptr::null;
 use windows_sys::Win32::{
@@ -10,7 +15,7 @@ use windows_sys::Win32::{
 
 const COLORS: [u32; 6] = [0xff514c, 0xffcd31, 0x26d990, 0x3095ff, 0xffffff, 0x172032];
 const WIDTHS: [f64; 4] = [1.5, 3., 6., 10.];
-#[derive(PartialEq, Clone, Copy)]
+#[derive(Debug, PartialEq, Clone, Copy)]
 enum Tool {
     Select,
     Pen,
@@ -21,6 +26,8 @@ enum Tool {
     Undo,
     Redo,
     Reset,
+    Ocr,
+    Translate,
     Cancel,
     Finish,
 }
@@ -28,6 +35,8 @@ pub enum Decision {
     Keep,
     Close,
     Save,
+    Ocr,
+    Translate,
 }
 type Button = (Tool, RECT, &'static str);
 pub struct Editor {
@@ -36,8 +45,12 @@ pub struct Editor {
     shaded: Surface,
     buf: Surface,
     pub model: Session,
+    pub ocr: Option<std::sync::mpsc::Receiver<Result<Recognition, String>>>,
+    translation: Option<Translation>,
+    pub shimmer: Option<Shimmer>,
     preview: Option<Rect>,
-    hovered_width: Option<usize>,
+    hovered: Option<Tool>,
+    icons: std::cell::OnceCell<Option<Surface>>,
     pen_cursor: Option<PenCursor>,
     colors: Colors,
     scale: f64,
@@ -93,8 +106,12 @@ impl Editor {
             shaded,
             buf,
             model,
+            ocr: None,
+            translation: None,
+            shimmer: None,
             preview: None,
-            hovered_width: None,
+            hovered: None,
+            icons: std::cell::OnceCell::new(),
             pen_cursor: None,
             colors,
             scale,
@@ -146,16 +163,17 @@ impl Editor {
     unsafe fn hover(&mut self, hwnd: HWND, cursor: Option<Point>) {
         if !self.drag {
             let button = cursor.and_then(|p| self.button_at(p));
-            let hovered = match button {
-                Some(Tool::Width(i)) => Some(i),
-                _ => None,
-            };
-            if hovered != self.hovered_width {
-                if self.hovered_width.is_none() {
+            let hovered = button.filter(|t| {
+                matches!(t, Tool::Width(_)) || icons::ACTIONS.iter().any(|(action, _)| action == t)
+            });
+            if hovered != self.hovered {
+                if self.hovered.is_none() {
                     self.track_leave(hwnd);
                 }
-                self.hovered_width = hovered;
-                InvalidateRect(hwnd, null(), 0);
+                self.hovered = hovered;
+                if let Some(damage) = self.hover_damage() {
+                    InvalidateRect(hwnd, &damage, 0);
+                }
             }
             if let Some(p) = cursor {
                 SetCursor(self.cursor_for(p, button));
@@ -193,7 +211,7 @@ impl Editor {
     fn toolbar_y(&self) -> Option<i32> {
         let s = &self.model;
         let a = s.area;
-        if !a.valid() || self.hide || (!s.idle() && s.mode == Mode::Select) {
+        if self.ocr.is_some() || !a.valid() || self.hide || (!s.idle() && s.mode == Mode::Select) {
             return None;
         }
         let h = self.px(32);
@@ -217,17 +235,25 @@ impl Editor {
             .into_iter()
             .find_map(|(t, r, _)| (p.x >= r.left as f64 && p.x < r.right as f64).then_some(t))
     }
-    fn buttons(&self) -> Vec<Button> {
+    fn hover_damage(&self) -> Option<RECT> {
+        let y = self.toolbar_y()?;
+        // Include both tooltip positions, even when the bar touches the screen edge.
+        Some(rect(0, y - self.px(42), self.shot.w, self.px(116)))
+    }
+
+    fn buttons(&self) -> ArrayVec<Button, 24> {
         let Some(y) = self.toolbar_y() else {
-            return vec![];
+            return ArrayVec::new();
         };
         let s = &self.model;
         let a = s.area;
-        let mut items = vec![
+        // Three tools, up to seven colors, four widths, three dividers and seven actions.
+        let mut items = ArrayVec::<_, 24>::new();
+        items.extend([
             (Tool::Select, 50, "选区"),
             (Tool::Rectangle, 50, "矩形"),
             (Tool::Pen, 50, "画笔"),
-        ];
+        ]);
         if s.mode != Mode::Select {
             for rgb in COLORS {
                 items.push((Tool::Color(rgb), 24, ""));
@@ -239,19 +265,21 @@ impl Editor {
             items.extend((0..WIDTHS.len()).map(|i| (Tool::Width(i), 24, "")));
             items.push((Tool::Divider, 11, ""));
         }
-        items.extend([
-            (Tool::Undo, 46, "撤销"),
-            (Tool::Redo, 46, "重做"),
-            (Tool::Reset, 46, "重选"),
-            (Tool::Cancel, 46, "取消"),
-            (Tool::Finish, 57, "完成"),
-        ]);
+        if s.mode == Mode::Select {
+            items.push((Tool::Divider, 11, ""));
+        }
+        for (tool, _) in icons::ACTIONS {
+            if tool == Tool::Cancel {
+                items.push((Tool::Divider, 11, ""));
+            }
+            items.push((tool, 32, ""));
+        }
         let margin = self.px(12);
         let width: i32 = items.iter().map(|(_, w, _)| self.px(*w)).sum();
         // On narrow displays reduce text padding to keep the dots easy to click.
         let excess = (width + 2 * margin - self.shot.w).max(0);
         let labels = items.iter().filter(|(_, _, text)| !text.is_empty()).count() as i32;
-        let trim = ((excess + labels - 1) / labels).min(self.px(12));
+        let trim = ((excess + labels - 1) / labels).min(self.px(20));
         let width = width - trim * labels;
         let h = self.px(32);
         let mut x = (a.right() as i32 - width)
@@ -288,9 +316,30 @@ impl Editor {
                 self.hide = false;
             }
             Tool::Finish if s.area.valid() => return Decision::Save,
+            Tool::Ocr | Tool::Translate if s.area.valid() && s.idle() => {
+                self.hide = false;
+                self.hovered = None;
+                if t == Tool::Translate {
+                    if let Some(layer) = &mut self.translation {
+                        layer.visible = !layer.visible;
+                        return Decision::Keep;
+                    }
+                }
+                return if t == Tool::Translate {
+                    Decision::Translate
+                } else {
+                    Decision::Ocr
+                };
+            }
             _ => {}
         }
         Decision::Keep
+    }
+    pub unsafe fn loading_frame(&self, dc: HDC) {
+        if let Some(effect) = &self.shimmer {
+            let a = self.model.area;
+            effect.draw(dc, &self.buf, (a.x as i32, a.y as i32));
+        }
     }
     pub unsafe fn paint(&self, output: HDC, dirty: RECT) {
         let s = &self.model;
@@ -318,7 +367,25 @@ impl Editor {
             let (x, y, r, b) = (a.x as i32, a.y as i32, a.right() as i32, a.bottom() as i32);
             let id = SaveDC(dc);
             IntersectClipRect(dc, x, y, r, b);
-            BitBlt(dc, x0, y0, dw, dh, self.shot.dc, x0, y0, SRCCOPY);
+            if let Some(layer) = self
+                .translation
+                .as_ref()
+                .filter(|v| v.visible && v.area == a)
+            {
+                BitBlt(
+                    dc,
+                    x,
+                    y,
+                    layer.image.w,
+                    layer.image.h,
+                    layer.image.dc,
+                    0,
+                    0,
+                    SRCCOPY,
+                );
+            } else {
+                BitBlt(dc, x0, y0, dw, dh, self.shot.dc, x0, y0, SRCCOPY);
+            }
             let offset = s.preview_offset();
             draw_ink(dc, &s.strokes, -offset.x as f32, -offset.y as f32);
             RestoreDC(dc, id);
@@ -343,7 +410,7 @@ impl Editor {
             };
             outline(1, edge);
             outline(0, border);
-            if s.area.valid() && s.idle() {
+            if self.ocr.is_none() && s.area.valid() && s.idle() {
                 for x1 in [x, (x + r) / 2, r] {
                     for y1 in [y, (y + b) / 2, b] {
                         if x1 == (x + r) / 2 && y1 == (y + b) / 2 {
@@ -370,7 +437,11 @@ impl Editor {
                     }
                 }
             }
-            if s.area.valid() && !self.hide && (s.idle() || s.mode == Mode::Select) {
+            if self.ocr.is_none()
+                && s.area.valid()
+                && !self.hide
+                && (s.idle() || s.mode == Mode::Select)
+            {
                 let l = x.min(w - self.px(145)).max(0);
                 let top = if y > self.px(40) {
                     y - self.px(37)
@@ -399,7 +470,55 @@ impl Editor {
                 bottom: last.1.bottom + pad,
             };
             rounded(dc, bar, 0x161922, self.px(11));
+            let size = self.px(32);
+            let atlas = self.icons.get_or_init(|| icons::strip(size));
+            let mut tip = None;
             for (t, mut r, text) in tools {
+                let hovered = self.hovered == Some(t);
+                if text.is_empty() {
+                    if let Some(i) = icons::ACTIONS.iter().position(|(action, _)| *action == t) {
+                        let muted = (t == Tool::Undo && s.strokes.is_empty())
+                            || (t == Tool::Redo && !s.can_redo());
+                        let title = if t == Tool::Translate
+                            && self.translation.as_ref().is_some_and(|v| v.visible)
+                        {
+                            "显示原图  Shift+T"
+                        } else {
+                            icons::ACTIONS[i].1
+                        };
+                        if hovered {
+                            tip = Some((r.left + size / 2, title));
+                        }
+                        if let Some(strip) = atlas {
+                            let (col, row) = if muted {
+                                (7, i as i32)
+                            } else {
+                                (i as i32, i32::from(hovered))
+                            };
+                            BitBlt(
+                                dc,
+                                r.left,
+                                r.top,
+                                size,
+                                size,
+                                strip.dc,
+                                col * size,
+                                row * size,
+                                SRCCOPY,
+                            );
+                        } else {
+                            label(
+                                dc,
+                                &self.font,
+                                title.split_whitespace().next().unwrap_or(""),
+                                r,
+                                0xffffff,
+                                DT_CENTER,
+                            );
+                        }
+                        continue;
+                    }
+                }
                 r.left += self.px(1);
                 r.right -= self.px(1);
                 let mid = (r.left + r.right) / 2;
@@ -413,7 +532,6 @@ impl Editor {
                     continue;
                 }
                 if let Tool::Width(i) = t {
-                    let hovered = self.hovered_width == Some(i);
                     let selected = s.width == WIDTHS[i];
                     if selected || hovered {
                         r.top += self.px(3);
@@ -429,21 +547,7 @@ impl Editor {
                     rounded(dc, rect(mid - q, cy - q, q * 2, q * 2), 0xf5f6fb, q);
                     if hovered {
                         let pixels = (WIDTHS[i] * self.scale * 1000.).round() / 1000.;
-                        let top = if bar.top >= self.px(36) {
-                            bar.top - self.px(33)
-                        } else {
-                            bar.bottom + self.px(6)
-                        };
-                        let tip = rect(mid - self.px(40), top, self.px(80), self.px(27));
-                        rounded(dc, tip, 0x161922, self.px(6));
-                        label(
-                            dc,
-                            &self.font,
-                            &format!("{pixels} px"),
-                            tip,
-                            0xffffff,
-                            DT_CENTER,
-                        );
+                        self.paint_tip(dc, bar, mid, &format!("{pixels} px"));
                     }
                     continue;
                 }
@@ -466,32 +570,57 @@ impl Editor {
                     rounded(dc, rect(mid - q, cy - q, q * 2, q * 2), rgb, q);
                     continue;
                 }
-                if t == Tool::Finish {
-                    rounded(dc, r, 0x226fef, self.px(7));
-                }
                 if (t == Tool::Pen && s.mode == Mode::Pen)
                     || (t == Tool::Rectangle && s.mode == Mode::Rectangle)
                     || (t == Tool::Select && s.mode == Mode::Select)
                 {
                     rounded(dc, r, 0x364152, self.px(7));
                 }
-                let muted =
-                    (t == Tool::Undo && s.strokes.is_empty()) || (t == Tool::Redo && !s.can_redo());
-                label(
-                    dc,
-                    &self.font,
-                    text,
-                    r,
-                    if muted { 0x757b89 } else { 0xffffff },
-                    DT_CENTER,
-                );
+                label(dc, &self.font, text, r, 0xffffff, DT_CENTER);
+            }
+            if let Some((mid, title)) = tip {
+                self.paint_tip(dc, bar, mid, title);
             }
         }
         RestoreDC(dc, saved);
         BitBlt(output, x0, y0, dw, dh, dc, x0, y0, SRCCOPY);
+        self.loading_frame(output);
+    }
+    unsafe fn paint_tip(&self, dc: HDC, bar: RECT, mid: i32, title: &str) {
+        let width = self.font.measure(dc, title).cx + self.px(20);
+        let x = (mid - width / 2)
+            .min(self.shot.w - width - self.px(5))
+            .max(self.px(5));
+        let top = if bar.top >= self.px(36) {
+            bar.top - self.px(33)
+        } else {
+            bar.bottom + self.px(6)
+        };
+        let tip = rect(x, top, width, self.px(27));
+        rounded(dc, tip, 0x161922, self.px(6));
+        label(dc, &self.font, title, tip, 0xffffff, DT_CENTER);
     }
     pub unsafe fn event(&mut self, hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Decision {
         let p = Point::new(l as i16 as f64, (l >> 16) as i16 as f64);
+        if self.ocr.is_some() {
+            match msg {
+                WM_CLOSE | WM_DISPLAYCHANGE | WM_CANCELMODE => return Decision::Close,
+                WM_KEYDOWN if w as u16 == VK_ESCAPE => {}
+                WM_RBUTTONDOWN => {}
+                WM_MOUSEMOVE => {
+                    SetCursor(LoadCursorW(std::ptr::null_mut(), IDC_ARROW));
+                    return Decision::Keep;
+                }
+                _ => return Decision::Keep,
+            }
+            // Disconnect this job. A late response cannot affect a new selection.
+            self.ocr = None;
+            self.shimmer = None;
+            KillTimer(hwnd, SHIMMER);
+            self.refresh_pointer(hwnd);
+            InvalidateRect(hwnd, null(), 0);
+            return Decision::Keep;
+        }
         let mut result = Decision::Keep;
         match msg {
             WM_RBUTTONDOWN | WM_CLOSE | WM_DISPLAYCHANGE | WM_CANCELMODE => return Decision::Close,
@@ -505,7 +634,7 @@ impl Editor {
                     return Decision::Save;
                 } else {
                     self.drag = true;
-                    self.hovered_width = None;
+                    self.hovered = None;
                     self.drawing_pen = self.model.mode == Mode::Pen && self.model.hit(p) == DRAW;
                     SetCapture(hwnd);
                     self.model.down(p);
@@ -567,6 +696,9 @@ impl Editor {
                     VK_ESCAPE => return Decision::Close,
                     VK_RETURN => result = self.tool(Tool::Finish),
                     VK_C if ctrl => result = self.tool(Tool::Finish),
+                    VK_T if !ctrl && msg == WM_KEYDOWN && l & (1 << 30) == 0 => {
+                        result = self.tool(if shift { Tool::Translate } else { Tool::Ocr })
+                    }
                     VK_Z if ctrl && shift => self.model.redo(),
                     VK_Z if ctrl => self.model.undo(),
                     VK_Y if ctrl => self.model.redo(),
@@ -596,6 +728,13 @@ impl Editor {
                 }
             }
             _ => return Decision::Keep,
+        }
+        if self
+            .translation
+            .as_ref()
+            .is_some_and(|v| v.area != self.model.area)
+        {
+            self.translation = None;
         }
         if self.model.area.valid() {
             self.preview = None;
@@ -660,7 +799,7 @@ mod tests {
                 let y = (r.top + r.bottom) / 2;
                 let xy = (x | y << 16) as isize;
                 e.event(hwnd, WM_MOUSEMOVE, 0, xy);
-                assert_eq!(e.hovered_width, Some(i));
+                assert_eq!(e.hovered, Some(Tool::Width(i)));
                 e.event(hwnd, WM_LBUTTONDOWN, 0, xy);
                 assert_eq!(e.model.width, WIDTHS[i]);
                 assert_eq!(e.model.mode, Mode::Rectangle);
@@ -670,7 +809,7 @@ mod tests {
                 assert_eq!(GetPixel(output.dc, x, y + e.px(9)), bgr(0x465163));
             }
             e.event(hwnd, WM_MOUSELEAVE, 0, 0);
-            assert_eq!(e.hovered_width, None);
+            assert_eq!(e.hovered, None);
             e.event(hwnd, WM_KEYDOWN, VK_OEM_4 as usize, 0);
             assert_eq!(e.model.width, 1.5);
             e.event(hwnd, WM_KEYDOWN, VK_B as usize, 0);
@@ -697,6 +836,146 @@ mod tests {
                 .buttons()
                 .iter()
                 .all(|(t, _, _)| !matches!(t, Tool::Width(_))));
+            DestroyWindow(hwnd);
+        }
+    }
+
+    #[test]
+    fn action_icons_have_hover_tips_and_share_one_bitmap() {
+        unsafe {
+            let _graphics = GdiPlus::start().unwrap();
+            let hwnd = hidden_window();
+            for scale in [1., 1.25, 1.5, 2.] {
+                let w = (720. * scale) as i32;
+                let h = (140. * scale) as i32;
+                let screen = rect(0, 0, w, h);
+                let shot = Surface::new(w, h).unwrap();
+                fill(shot.dc, screen, 0xe1e6ee);
+                let output = Surface::new(w, h).unwrap();
+                let mut e = Editor::from_surface(screen, shot, scale, Colors::default()).unwrap();
+                e.model.all();
+                assert!(e.icons.get().is_none());
+                e.paint(output.dc, screen);
+                let atlas = e.icons.get().unwrap().as_ref().unwrap().dc;
+                for (action, title) in icons::ACTIONS {
+                    assert!(!title.is_empty());
+                    let (_, r, text) = e.buttons().into_iter().find(|b| b.0 == action).unwrap();
+                    assert!(text.is_empty());
+                    assert_eq!(r.right - r.left, e.px(32));
+                    let x = (r.left + r.right) / 2;
+                    let y = (r.top + r.bottom) / 2;
+                    let pos = (x | (y << 16)) as isize;
+                    e.event(hwnd, WM_MOUSEMOVE, 0, pos);
+                    assert_eq!(e.hovered, Some(action));
+                    let damage = e.hover_damage().unwrap();
+                    assert!(damage.bottom - damage.top < h);
+                    e.paint(output.dc, damage);
+                    assert_eq!(e.icons.get().unwrap().as_ref().unwrap().dc, atlas);
+                    assert_eq!(GetPixel(output.dc, x, r.top - e.px(14)), bgr(0x161922));
+                    if action == Tool::Ocr {
+                        if let Some(dir) = std::env::var_os("LUMA_TEST_IMAGES") {
+                            let (rgb, w, h) = output.export(e.model.area, &[]).unwrap();
+                            std::fs::write(
+                                std::path::PathBuf::from(dir).join(format!("toolbar-{scale}.png")),
+                                luma_core::encode_png(&rgb, w, h).unwrap(),
+                            )
+                            .unwrap();
+                        }
+                    }
+                }
+                e.event(hwnd, WM_MOUSELEAVE, 0, 0);
+                assert!(e.hovered.is_none());
+            }
+            DestroyWindow(hwnd);
+        }
+    }
+
+    #[test]
+    fn inline_translation_toggles_and_exports_under_annotations() {
+        unsafe {
+            let _graphics = GdiPlus::start().unwrap();
+            let hwnd = hidden_window();
+            for translated in [false, true] {
+                let screen = rect(0, 0, 960, 720);
+                let shot = Surface::new(960, 720).unwrap();
+                fill(shot.dc, screen, 0xffffff);
+                let mut e = Editor::from_surface(screen, shot, 1., Colors::default()).unwrap();
+                e.model.down(Point::new(100., 90.));
+                e.model.up(Point::new(820., 510.));
+                e.model.mode = Mode::Rectangle;
+                e.model.down(Point::new(160., 150.));
+                e.model.up(Point::new(440., 300.));
+                let block = luma_core::ocr::inline::Block {
+                    x: 20,
+                    y: 20,
+                    w: 200,
+                    h: 38,
+                    bg: 0x185bb2,
+                    ink: 0xffffff,
+                    title: false,
+                    centered: true,
+                    extra: 0,
+                    text: "复制文本".into(),
+                };
+                assert!(e.apply_translation(&[block]));
+                assert_eq!(GetPixel(e.shot.dc, 121, 111), bgr(0xffffff));
+                let output = Surface::new(960, 720).unwrap();
+                e.paint(output.dc, screen);
+                assert_eq!(GetPixel(output.dc, 121, 111), bgr(0x185bb2));
+                assert!(matches!(e.tool(Tool::Translate), Decision::Keep));
+                e.paint(output.dc, screen);
+                assert_eq!(GetPixel(output.dc, 121, 111), bgr(0xffffff));
+                if translated {
+                    assert!(matches!(e.tool(Tool::Translate), Decision::Keep));
+                }
+                let (pixels, w, h) = e.export().unwrap();
+                assert_eq!((w, h), (720, 420));
+                let offset = (21 * 720 + 21) * 3;
+                assert_eq!(
+                    &pixels[offset..offset + 3],
+                    if translated {
+                        &[0x18, 0x5b, 0xb2]
+                    } else {
+                        &[255; 3]
+                    }
+                );
+                assert!(pixels[60 * 720 * 3..61 * 720 * 3].iter().any(|&c| c != 255));
+            }
+            DestroyWindow(hwnd);
+        }
+    }
+
+    #[test]
+    fn ocr_only_runs_on_idle_selections_and_cancel_detaches_the_job() {
+        unsafe {
+            let _graphics = GdiPlus::start().unwrap();
+            let screen = rect(0, 0, 960, 720);
+            let shot = Surface::new(960, 720).unwrap();
+            let mut e = Editor::from_surface(screen, shot, 1., Colors::default()).unwrap();
+            let hwnd = hidden_window();
+            let trigger = |e: &mut Editor| e.event(hwnd, WM_KEYDOWN, VK_T as usize, 0);
+            assert!(matches!(trigger(&mut e), Decision::Keep));
+            e.model.all();
+            let area = e.model.area;
+            e.event(hwnd, WM_LBUTTONDOWN, 0, 80 | 90 << 16);
+            assert!(matches!(trigger(&mut e), Decision::Keep));
+            e.event(hwnd, WM_LBUTTONUP, 0, 260 | 270 << 16);
+            assert!(matches!(trigger(&mut e), Decision::Ocr));
+            assert!(matches!(e.tool(Tool::Translate), Decision::Translate));
+            assert!(e.buttons().iter().any(|b| b.0 == Tool::Ocr));
+            let (tx, rx) = std::sync::mpsc::channel();
+            e.ocr = Some(rx);
+            assert!(e.buttons().is_empty());
+            assert!(matches!(trigger(&mut e), Decision::Keep));
+            e.event(hwnd, WM_KEYDOWN, VK_N as usize, 0);
+            assert_eq!(e.model.area, area);
+            e.event(hwnd, WM_KEYDOWN, VK_ESCAPE as usize, 0);
+            assert!(tx.send(Ok(Recognition::Text("late".into()))).is_err());
+            assert_eq!(e.model.strokes.len(), 1);
+            assert!(matches!(e.tool(Tool::Finish), Decision::Save));
+            assert!(e.apply_translation(&[]));
+            e.event(hwnd, WM_KEYDOWN, VK_N as usize, 0);
+            assert!(e.translation.is_none());
             DestroyWindow(hwnd);
         }
     }

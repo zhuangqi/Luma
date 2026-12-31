@@ -45,6 +45,20 @@ LumaStroke luma_stroke(const LumaSession *s, size_t index);
 // 0 = saved, 1 = saved without receipt, -1 = I/O error (value holds details).
 LumaSaved luma_save(const char *root,const char *receipts,const char *stamp,const uint8_t *png,size_t len);
 void luma_string_free(char *value);
+// 0 missing, 1 stored in the system, 2 external config, -1 unavailable.
+int32_t luma_ocr_key_source(const char *private_dir);
+// NULL deletes the stored key. Returns an owned error or NULL on success.
+char *luma_ocr_set_key(const char *key);
+// Returns a localized language name or NULL at the end. Free with luma_string_free.
+char *luma_language(size_t index);
+size_t luma_translation_target(const char *text);
+char *luma_translate(const char *text, size_t target, const char *private_dir, uint8_t *success);
+// Layout mode returns JSON blocks for luma_translate_layout, which returns
+// translated blocks in crop pixels with RGB colours. Both return owned strings.
+char *luma_translate_layout(const char *layout, const char *private_dir, uint8_t *success);
+// Synchronous. Tightly packed RGBA8. Free the returned text or error with luma_string_free.
+char *luma_ocr(const uint8_t *rgba, size_t len, uint32_t w, uint32_t h,
+               uint8_t layout, const char *private_dir, uint8_t *success);
 LumaSweep luma_sweep(const char *root,const char *receipts,uint64_t seconds,uint8_t (*recycle)(const char*));
 // Synchronous. The context is borrowed only while this call is running.
 LumaSweep luma_sweep_cancellable(const char *root, const char *receipts, uint64_t seconds,

@@ -35,6 +35,56 @@ fn online(h: &Hub) -> bool {
     h.view().peers.iter().any(|p| p.trusted && p.online)
 }
 
+#[test]
+#[ignore = "requires multicast support on the local loopback interface"]
+fn open_panel_recovers_missed_resolution_and_peer_restart() {
+    let _lock = DISCOVERY.lock().unwrap_or_else(|e| e.into_inner());
+    let l = tempdir().unwrap();
+    let r = tempdir().unwrap();
+    let ka = Identity::generate().unwrap();
+    let kb = Identity::generate().unwrap();
+    fixture(l.path(), &ka, &kb);
+    fixture(r.path(), &kb, &ka);
+    let (tx, rx) = mpsc::channel();
+    let a = Hub::start(l.path().into(), l.path().join("inbox"), move || {
+        let _ = tx.send(());
+    });
+    // Consume snapshots only on the host's wake-up, never on a UI timer.
+    let expect = |online: bool| {
+        let deadline = Instant::now() + Duration::from_secs(12);
+        loop {
+            rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap_or_else(|_| panic!("missing panel update: online={online}"));
+            let v = a.poll(|_| false);
+            if v.target == kb.id()
+                && v.peers
+                    .iter()
+                    .any(|p| p.id == v.target && p.trusted && p.online == online)
+            {
+                break;
+            }
+        }
+    };
+    expect(false);
+    a.panel(true);
+    let b = launch(r.path());
+    expect(true);
+    // Lose the resolution while the daemon still has the records cached.
+    // An unchanged advertisement alone won't emit another ServiceResolved.
+    a.shared.model.lock().unwrap().peers.remove(&kb.id());
+    expect(true);
+    drop(b);
+    expect(false);
+    let b = launch(r.path());
+    expect(true);
+    assert_eq!(
+        a.shared.model.lock().unwrap().peers[&kb.id()].addrs[0].port(),
+        b.shared.model.lock().unwrap().port
+    );
+    a.send(Payload::Text("reconnected".into())).unwrap();
+    wait_until("delivery after rediscovery", || b.view().texts == 1);
+}
+
 // The child leaves two running hubs, their sockets, and an unfinished file
 // behind without executing any drop handlers. A fresh process must be able
 // to rediscover the original peer, reopen the manifest, and seek forward.

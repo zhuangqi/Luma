@@ -65,17 +65,7 @@ fn pixels(data: &[u8]) -> io::Result<(u32, u32, Vec<u8>)> {
 #[cfg(windows)]
 pub fn png(data: &[u8]) -> io::Result<Vec<u8>> {
     let (w, h, rgb) = pixels(data)?;
-    let mut output = vec![];
-    {
-        let mut encoder = png::Encoder::new(&mut output, w, h);
-        encoder.set_color(png::ColorType::Rgb);
-        encoder.set_depth(png::BitDepth::Eight);
-        encoder.set_compression(png::Compression::Fast);
-        let mut writer = encoder.write_header().map_err(io::Error::other)?;
-        writer.write_image_data(&rgb).map_err(io::Error::other)?;
-        writer.finish().map_err(io::Error::other)?;
-    }
-    Ok(output)
+    luma_core::encode_png(&rgb, w, h)
 }
 #[test]
 fn screenshot_roundtrip_preserves_rgb_and_row_padding() {

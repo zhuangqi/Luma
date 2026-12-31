@@ -199,6 +199,132 @@ use transfer::{Hub, Payload};
 fn returned(s: String) -> *mut c_char {
     CString::new(s).map_or(std::ptr::null_mut(), CString::into_raw)
 }
+
+#[no_mangle]
+pub unsafe extern "C" fn luma_ocr_key_source(private_dir: *const c_char) -> i32 {
+    let dir = CStr::from_ptr(private_dir).to_string_lossy();
+    ocr::key_source(Path::new(dir.as_ref())).map_or(-1, |source| source as i32)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn luma_ocr_set_key(key: *const c_char) -> *mut c_char {
+    let key = (!key.is_null()).then(|| CStr::from_ptr(key).to_string_lossy());
+    match ocr::set_key(key.as_deref()) {
+        Ok(()) => std::ptr::null_mut(),
+        Err(error) => returned(error.to_owned()),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn luma_language(index: usize) -> *mut c_char {
+    ocr::LANGUAGES
+        .get(index)
+        .map_or(std::ptr::null_mut(), |s| returned((*s).to_owned()))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn luma_translation_target(text: *const c_char) -> usize {
+    if text.is_null() {
+        return 0;
+    }
+    ocr::translation_target(&CStr::from_ptr(text).to_string_lossy())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn luma_translate(
+    text: *const c_char,
+    target: usize,
+    private_dir: *const c_char,
+    success: &mut u8,
+) -> *mut c_char {
+    *success = 0;
+    if text.is_null() || private_dir.is_null() {
+        return std::ptr::null_mut();
+    }
+    let dir = CStr::from_ptr(private_dir).to_string_lossy();
+    let text = CStr::from_ptr(text).to_string_lossy();
+    match ocr::translate(&text, target, Path::new(dir.as_ref())) {
+        Ok(text) => {
+            *success = 1;
+            returned(text)
+        }
+        Err(error) => returned(error),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn luma_translate_layout(
+    layout: *const c_char,
+    private_dir: *const c_char,
+    success: &mut u8,
+) -> *mut c_char {
+    *success = 0;
+    if layout.is_null() || private_dir.is_null() {
+        return std::ptr::null_mut();
+    }
+    let dir = CStr::from_ptr(private_dir).to_string_lossy();
+    let Ok(blocks) = serde_json::from_slice(CStr::from_ptr(layout).to_bytes()) else {
+        return returned("识别结果异常。".into());
+    };
+    layout_result(
+        ocr::inline::translate(blocks, Path::new(dir.as_ref())),
+        success,
+    )
+}
+
+fn layout_result(result: Result<Vec<ocr::inline::Block>, String>, success: &mut u8) -> *mut c_char {
+    match result {
+        Ok(blocks) => match serde_json::to_string(&blocks) {
+            Ok(json) => {
+                *success = 1;
+                returned(json)
+            }
+            Err(_) => returned("无法读取文字位置。".into()),
+        },
+        Err(error) => returned(error),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn luma_ocr(
+    rgba: *const u8,
+    len: usize,
+    w: u32,
+    h: u32,
+    layout: u8,
+    private_dir: *const c_char,
+    success: &mut u8,
+) -> *mut c_char {
+    *success = 0;
+    if rgba.is_null()
+        || private_dir.is_null()
+        || len > isize::MAX as usize
+        || (w as usize)
+            .checked_mul(h as usize)
+            .and_then(|n| n.checked_mul(4))
+            != Some(len)
+    {
+        return returned("选区像素无效。".into());
+    }
+    let mut rgb = Vec::with_capacity(len / 4 * 3);
+    for p in std::slice::from_raw_parts(rgba, len).chunks_exact(4) {
+        rgb.extend_from_slice(&p[..3]);
+    }
+    let dir = CStr::from_ptr(private_dir).to_string_lossy();
+    if layout != 0 {
+        return layout_result(
+            ocr::inline::locate(rgb, w, h, Path::new(dir.as_ref())),
+            success,
+        );
+    }
+    match ocr::recognize(rgb, w, h, Path::new(dir.as_ref())) {
+        Ok(text) => {
+            *success = 1;
+            returned(text)
+        }
+        Err(error) => returned(error),
+    }
+}
 #[no_mangle]
 // An extern "C" fn pointer does not implement Rust's Fn() on our minimum toolchain.
 #[allow(clippy::redundant_closure)]
@@ -333,6 +459,25 @@ pub unsafe extern "C" fn luma_drop_bitmap(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ocr_rejects_bad_stride_and_ignores_alpha_on_solid_crops() {
+        let pixels = [12, 24, 36, 0, 12, 24, 36, 255];
+        for len in [7, 8] {
+            let mut ok = 1;
+            unsafe {
+                let result = luma_ocr(pixels.as_ptr(), len, 2, 1, 0, c".".as_ptr(), &mut ok);
+                assert_eq!(ok, 0);
+                let error = CStr::from_ptr(result).to_str().unwrap();
+                assert!(error.starts_with(if len == 7 {
+                    "选区像素无效"
+                } else {
+                    "未识别到文字"
+                }));
+                luma_string_free(result);
+            }
+        }
+    }
 
     #[test]
     fn window_list_is_copied_and_empty_input_is_allowed() {

@@ -2,6 +2,33 @@ use super::*;
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
 
 impl Settings {
+    // msctls_hotkey32 adds a square non-client edge at creation. Keep it
+    // only when high contrast delegates the entire field to Windows.
+    pub unsafe fn sync_hotkey_frames(&self, high_contrast: bool) {
+        for action in ACTIONS {
+            let child = GetDlgItem(self.hwnd, action.control() as i32);
+            let style = GetWindowLongW(child, GWL_EXSTYLE) as u32;
+            if (style & WS_EX_CLIENTEDGE != 0) == high_contrast {
+                continue;
+            }
+            let next = if high_contrast {
+                style | WS_EX_CLIENTEDGE
+            } else {
+                style & !WS_EX_CLIENTEDGE
+            };
+            SetWindowLongW(child, GWL_EXSTYLE, next as i32);
+            SetWindowPos(
+                child,
+                null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+
     pub unsafe fn control_message(
         &self,
         msg: u32,
@@ -18,7 +45,13 @@ impl Settings {
             if header.code != NM_CUSTOMDRAW
                 || !matches!(
                     id,
-                    BORDER_COLOR | INK_COLOR | RESET_COLORS | FOLDER | INBOX_FOLDER | APPLY
+                    BORDER_COLOR
+                        | INK_COLOR
+                        | RESET_COLORS
+                        | FOLDER
+                        | INBOX_FOLDER
+                        | OCR_KEY
+                        | APPLY
                 )
                 || GetDlgItem(self.hwnd, id as i32) != header.hwndFrom
             {
@@ -68,6 +101,8 @@ impl Settings {
         let hot = state & CDIS_HOT != 0;
         let pressed = state & CDIS_SELECTED != 0;
         let disabled = state & CDIS_DISABLED != 0;
+        let show_focus = state & CDIS_FOCUS != 0
+            && SendMessageW(child, WM_QUERYUISTATE, 0, 0) & UISF_HIDEFOCUS as isize == 0;
         let bounds = rect_client;
         let text_color = if disabled {
             colors.disabled
@@ -87,17 +122,17 @@ impl Settings {
             let mut text_color = text_color;
             if is_tab(id) {
                 let selected = id == self.page;
-                if selected || hot || pressed {
-                    canvas.rounded(bounds, colors.button(hot, pressed), p(6));
+                let mut face = bounds;
+                if show_focus {
+                    canvas.rounded(bounds, colors.accent, p(7));
+                    InflateRect(&mut face, -p(1), -p(1));
+                }
+                if selected || hot || pressed || show_focus {
+                    canvas.rounded(face, colors.button(hot, pressed), p(6));
                 }
                 if selected {
                     canvas.rounded(
-                        rect(
-                            (bounds.right - p(20)) / 2,
-                            bounds.bottom - p(4),
-                            p(20),
-                            p(3),
-                        ),
+                        rect((bounds.right - p(20)) / 2, face.bottom - p(4), p(20), p(3)),
                         colors.accent,
                         p(2),
                     );
@@ -105,7 +140,7 @@ impl Settings {
                 canvas.label(&self.font, &title, bounds, text_color, DT_CENTER);
             } else if is_toggle(id) {
                 let checked = SendMessageW(child, BM_GETCHECK, 0, 0) == BST_CHECKED as isize;
-                let x = bounds.right - p(44);
+                let x = bounds.right - p(42);
                 let y = (bounds.top + bounds.bottom - p(22)) / 2;
                 let track = match (checked, pressed || hot, disabled) {
                     (_, _, true) => colors.rule,
@@ -113,7 +148,12 @@ impl Settings {
                     (false, true, false) => colors.disabled,
                     _ => colors.rule,
                 };
-                canvas.rounded(rect(x, y, p(42), p(22)), track, p(11));
+                let mut rail = rect(x, y, p(42), p(22));
+                if show_focus {
+                    canvas.rounded(rail, colors.ink, p(11));
+                    InflateRect(&mut rail, -p(1), -p(1));
+                }
+                canvas.rounded(rail, track, (rail.bottom - rail.top) / 2);
                 let offset = if checked { p(23) } else { p(3) };
                 canvas.rounded(
                     rect(x + offset, y + p(3), p(16), p(16)),
@@ -135,9 +175,7 @@ impl Settings {
                 canvas.label(&self.font, &title, bounds, text_color, DT_CENTER);
             }
         });
-        if state & CDIS_FOCUS != 0
-            && SendMessageW(child, WM_QUERYUISTATE, 0, 0) & UISF_HIDEFOCUS as isize == 0
-        {
+        if show_focus && !is_tab(id) && !is_toggle(id) {
             let mut focus = rect_client;
             InflateRect(&mut focus, -p(3), -p(3));
             DrawFocusRect(dc, &focus);
@@ -155,6 +193,14 @@ pub(super) unsafe extern "system" fn field_proc(
     id: usize,
     _: usize,
 ) -> LRESULT {
+    if msg == WM_LBUTTONDOWN && (is_tab(id as u32) || is_toggle(id as u32)) {
+        SendMessageW(
+            child,
+            WM_CHANGEUISTATE,
+            (UIS_SET | (UISF_HIDEFOCUS << 16)) as usize,
+            0,
+        );
+    }
     if matches!(msg, WM_PAINT | WM_PRINT | WM_PRINTCLIENT | WM_ERASEBKGND) {
         if let Some(Some(result)) = crate::host::with_settings(|settings, colors| {
             if colors.high_contrast {

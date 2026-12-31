@@ -119,14 +119,18 @@ impl Surface {
         ReleaseDC(null_mut(), screen);
         (ok != 0).then_some(s)
     }
-    pub unsafe fn export(&self, a: Area, marks: &[Stroke]) -> Option<(Vec<u8>, u32, u32)> {
+    pub unsafe fn crop(&self, a: Area) -> Option<Self> {
         let dst = Self::new(a.w as i32, a.h as i32)?;
-        if BitBlt(
+        (BitBlt(
             dst.dc, 0, 0, dst.w, dst.h, self.dc, a.x as i32, a.y as i32, SRCCOPY,
-        ) == 0
-        {
-            return None;
-        }
+        ) != 0)
+            .then_some(dst)
+    }
+    pub unsafe fn export(&self, a: Area, marks: &[Stroke]) -> Option<(Vec<u8>, u32, u32)> {
+        self.crop(a)?.export_crop(a, marks)
+    }
+    pub unsafe fn export_crop(self, a: Area, marks: &[Stroke]) -> Option<(Vec<u8>, u32, u32)> {
+        let dst = self;
         if !marks.is_empty() && !draw_ink(dst.dc, marks, a.x as f32, a.y as f32) {
             return None;
         }
@@ -393,4 +397,182 @@ pub unsafe fn dim(dc: HDC, w: i32, h: i32) {
         gp::GdipDeleteBrush(brush.cast());
     }
     gp::GdipDeleteGraphics(g);
+}
+
+// Reuse one premultiplied translucent texture and one strip of working
+// pixels. The base is immutable, so highlights never build up across frames.
+pub const SHIMMER: usize = 0x524;
+pub struct Shimmer {
+    area: RECT,
+    mask: Surface,
+    strip: Surface,
+    start: std::time::Instant,
+    previous: std::cell::Cell<i32>,
+}
+
+impl Shimmer {
+    pub unsafe fn new(area: RECT) -> Option<Self> {
+        let width = area.right - area.left;
+        let height = area.bottom - area.top;
+        if width < 1 || height < 1 {
+            return None;
+        }
+        let span = (width * 7 / 10).clamp(1, 1280);
+        let strip = Surface::new(span, height.min(128))?;
+        let slope = (height as f32 * 0.32 / span as f32).min(0.26);
+        let texture = Surface::raster(384, 96, |x, y| {
+            // Violet and cyan shoulders with a soft luminous centre.
+            let t = ((x / 384. - 0.5) + (y / 96. - 0.5) * slope) / (1. - slope);
+            let stops: [(f32, u32, f32); 7] = [
+                (-0.50, 0x8762ff, 0.),
+                (-0.29, 0x8762ff, 0.17),
+                (-0.13, 0x508cff, 0.29),
+                (0., 0xe4faff, 0.41),
+                (0.11, 0x38dcf4, 0.31),
+                (0.29, 0x5198ff, 0.15),
+                (0.50, 0x5198ff, 0.),
+            ];
+            let Some(pair) = stops.windows(2).find(|s| t >= s[0].0 && t < s[1].0) else {
+                return 0;
+            };
+            let [(a, c1, o1), (b, c2, o2)] = [pair[0], pair[1]];
+            let k = (t - a) / (b - a);
+            let k = k * k * (3. - 2. * k);
+            let alpha = o1 + (o2 - o1) * k;
+            let channel = |shift: u32| {
+                let l = ((c1 >> shift) & 255) as f32;
+                let r = ((c2 >> shift) & 255) as f32;
+                (((l + (r - l) * k) * alpha).round() as u32) << shift
+            };
+            (((alpha * 255.).round() as u32) << 24) | channel(16) | channel(8) | channel(0)
+        })?;
+        // Scale once into a matching 32-bit DIB. Each frame then only needs
+        // unscaled alpha blending, with a small reusable buffer for the output.
+        let mask = Surface::new(span, height)?;
+        if StretchBlt(
+            mask.dc, 0, 0, span, height, texture.dc, 0, 0, texture.w, texture.h, SRCCOPY,
+        ) == 0
+        {
+            return None;
+        }
+        Some(Self {
+            area,
+            mask,
+            strip,
+            start: std::time::Instant::now(),
+            previous: std::cell::Cell::new(-span),
+        })
+    }
+
+    // Source coordinates are screen-relative in the editor and local in the viewer.
+    pub unsafe fn draw(&self, output: HDC, base: &Surface, src: (i32, i32)) {
+        self.frame(output, base, src, self.start.elapsed().as_millis() as u64);
+    }
+
+    unsafe fn frame(&self, output: HDC, base: &Surface, (sx, sy): (i32, i32), time: u64) {
+        let r = self.area;
+        let width = r.right - r.left;
+        let span = self.strip.w;
+        let height = self.mask.h;
+        let x = (((time + 190) % 1700) * (width + span) as u64 / 1700) as i32 - span;
+        let prev = self.previous.replace(x);
+        let restore = |start: i32, end: i32| {
+            let left = start.max(0);
+            let right = end.min(width);
+            if right > left {
+                BitBlt(
+                    output,
+                    r.left + left,
+                    r.top,
+                    right - left,
+                    height,
+                    base.dc,
+                    sx + left,
+                    sy,
+                    SRCCOPY,
+                );
+            }
+        };
+        // Restore just the trailing edge, including wrap-around and skipped frames.
+        if x >= prev {
+            restore(prev, x.min(prev + span));
+        } else {
+            restore(prev.max(x + span), prev + span);
+        }
+        let left = x.max(0);
+        let visible = (x + span).min(width) - left;
+        if visible <= 0 {
+            return;
+        }
+        let dc = self.strip.dc;
+        let mut y = 0;
+        while y < height {
+            let rows = self.strip.h.min(height - y);
+            BitBlt(dc, 0, 0, visible, rows, base.dc, sx + left, sy + y, SRCCOPY);
+            GdiAlphaBlend(
+                dc,
+                0,
+                0,
+                visible,
+                rows,
+                self.mask.dc,
+                left - x,
+                y,
+                visible,
+                rows,
+                BLENDFUNCTION {
+                    BlendOp: AC_SRC_OVER as u8,
+                    BlendFlags: 0,
+                    SourceConstantAlpha: 255,
+                    AlphaFormat: AC_SRC_ALPHA as u8,
+                },
+            );
+            BitBlt(
+                output,
+                r.left + left,
+                r.top + y,
+                visible,
+                rows,
+                dc,
+                0,
+                0,
+                SRCCOPY,
+            );
+            y += rows;
+        }
+    }
+}
+
+#[test]
+fn loading_sweeps_the_selection_without_tinting_the_source_or_leaving_trails() {
+    unsafe {
+        let source = Surface::new(320, 144).unwrap();
+        let output = Surface::new(320, 144).unwrap();
+        let area = rect(12, 12, 296, 120);
+        let effect = Shimmer::new(area).unwrap();
+        fill(source.dc, rect(0, 0, 320, 144), 0xffffff);
+        fill(output.dc, rect(0, 0, 320, 144), 0xffffff);
+        let mut swept = [false; 9];
+        for t in (0..1700).step_by(34) {
+            effect.frame(output.dc, &source, (12, 12), t);
+            for (i, y) in [13, 72, 130].into_iter().enumerate() {
+                for (j, x) in [13, 160, 306].into_iter().enumerate() {
+                    swept[i * 3 + j] |= GetPixel(output.dc, x, y) != 0xffffff;
+                }
+            }
+            assert_eq!(GetPixel(output.dc, 11, 72), 0xffffff);
+            assert_eq!(GetPixel(output.dc, 160, 11), 0xffffff);
+            assert_eq!(GetPixel(output.dc, 308, 72), 0xffffff);
+            assert_eq!(GetPixel(output.dc, 160, 132), 0xffffff);
+            assert_eq!(GetPixel(source.dc, 160, 72), 0xffffff);
+        }
+        assert!(swept.iter().all(|&hit| hit));
+        effect.frame(output.dc, &source, (12, 12), 660);
+        let center = GetPixel(output.dc, 160, 72);
+        assert_ne!(center, 0xffffff);
+        effect.frame(output.dc, &source, (12, 12), 660 + 1700);
+        assert_eq!(GetPixel(output.dc, 160, 72), center);
+        effect.frame(output.dc, &source, (12, 12), 1510 + 1700);
+        assert_eq!(GetPixel(output.dc, 160, 72), 0xffffff);
+    }
 }

@@ -607,12 +607,17 @@ private func streamError(_ code: SCStreamError.Code) -> NSError {
   luma_down(otherDisplay.raw, LumaPoint(x: 120, y: 120))
   luma_up(otherDisplay.raw, LumaPoint(x: 210, y: 190))
   var clicked: Snapshot?
+  var ocr: Snapshot?
+  var requestedTranslation = false
+  view.onOCR = { ocr = $0; requestedTranslation = $1 }
   view.onActivate = { luma_clear(otherDisplay.raw) }
   view.onSave = { clicked = $0 }
   view.hover(at: CGPoint(x: 90, y: 90))
   try expect(view.windowPreview == front && view.toolbar.isHidden, "preview before the first move")
   key(36)
   try expect(clicked == nil && !view.model.state.area.valid, "return ignores a preview")
+  key(17)
+  try expect(ocr == nil, "OCR ignores a window preview")
   let previewImage = try render(view, "test-window-preview")
   let previewScale = previewImage.width / 720
   try expect(
@@ -636,6 +641,58 @@ private func streamError(_ code: SCStreamError.Code) -> NSError {
   mouse(.leftMouseUp, 250, 190)
   mouse(.mouseMoved, 50, 50)
   try expect(view.windowPreview == nil && view.model.state.count == 1, "hover preserves annotated area")
+  key(17)
+  try expect(ocr?.area == view.model.state.area.rect && clicked == nil, "OCR uses the committed crop")
+  try expect(!requestedTranslation, "plain T only extracts text")
+  key(17, [.shift])
+  try expect(requestedTranslation, "shift T translates the same crop")
+  if let screen = NSScreen.main, let ocr, let preview = ocr.image.cropping(to: ocr.area) {
+    let text = "文字\n    Q4_2026.xlsx"
+    let result = OCRResultWindow(screen: screen)
+    try expect(OCRLanguage.names[OCRLanguage.target(for: "待机私有内存 46.7 MiB")] == "英语",
+      "Chinese text with units targets English")
+    try expect(OCRLanguage.names[OCRLanguage.target(for: "Copy text")] == "简体中文",
+      "English text targets Simplified Chinese")
+    let block = TranslatedBlock(x: 10, y: 10, w: 140, h: 42, extra: 0, bg: 0x185bb2,
+      ink: 0xffffff, title: false, centered: true, text: "复制文本")
+    let translated = try TranslatedBlock.render([block], on: preview)
+    view.showTranslation(translated)
+    key(36)
+    guard let translatedShot = clicked else { throw Failure("Missing translated selection") }
+    let exported = try translatedShot.rendered()
+    try expect(rgb(exported, x: 11, y: 11) == 0x185bb2, "export uses translated crop")
+    clicked = nil
+    requestedTranslation = false
+    key(17, [.shift])
+    key(36)
+    try expect(!requestedTranslation && clicked?.translated == nil, "toggle restores source without a request")
+    clicked = nil
+    result.append(OCRPage(text: text, image: preview))
+    guard let root = result.contentView, let editor = result.initialFirstResponder as? NSTextView,
+      let image = root.subviews.compactMap({ $0 as? NSImageView }).first
+    else { throw Failure("Missing result preview or editor") }
+    let buttons = root.subviews.flatMap { $0.subviews }.compactMap { $0 as? NSButton }
+    try expect(buttons.map { $0.title } == ["复制全文"], "single copy action")
+    let actions = root.subviews.flatMap { $0.subviews }.compactMap { $0 as? NSStackView }
+      .flatMap { $0.arrangedSubviews }.compactMap { $0 as? NSButton }
+    try expect(actions.count == 10 && actions.allSatisfy { $0.toolTip != nil },
+      "complete viewer toolbar with tooltips")
+    try expect(result.sheetParent == nil && editor.isEditable && editor.string == text,
+      "independent editable OCR result preserves line breaks")
+    for width in [540, 960] {
+      result.setContentSize(NSSize(width: CGFloat(width), height: 400))
+      root.layoutSubtreeIfNeeded()
+      try expect(image.frame.width > 0 && image.frame.maxX <= editor.convert(editor.bounds, to: root).minX,
+        "result preview stays to the left of editable text")
+    }
+    result.close()
+  }
+  view.ocrRequest = UUID()
+  key(36)
+  key(53)
+  try expect(
+    clicked == nil && view.ocrRequest == nil && view.model.state.count == 1,
+    "escape cancels OCR without saving or discarding annotations")
   key(36)
   guard let clicked else { throw Failure("window selection did not finish") }
   let crop = try clicked.rendered()
@@ -665,8 +722,12 @@ private func streamError(_ code: SCStreamError.Code) -> NSError {
     rgb(selectionImage, x: 70 * factor, y: 315 * factor) == 0xffffff,
     "white crop border on light content")
   view.action(.color(0xffcd31))
-  let widths = view.toolbar.subviews.compactMap { $0 as? NSButton }
-    .filter { $0.toolTip?.hasPrefix("笔画粗细") == true }
+  let tools = view.toolbar.subviews.compactMap { $0 as? NSButton }
+  for name in ["撤销", "重做", "重选", "提取文字", "截图翻译", "取消", "完成"] {
+    try expect(tools.contains { $0.image != nil && $0.toolTip?.hasPrefix(name) == true },
+      "action icon and tooltip for \(name)")
+  }
+  let widths = tools.filter { $0.toolTip?.hasPrefix("笔画粗细") == true }
   try expect(widths.count == 4 && view.model.state.width == 3, "four presets, second selected")
   try expect(widths[0].toolTip == "笔画粗细 3 px", "width tooltip uses 2x source pixels")
   widths[3].performClick(nil)

@@ -372,6 +372,9 @@ impl Progress<'_> {
         } else {
             "联网后自动续传".into()
         };
+        if !m.waiting {
+            m.wake_discovery();
+        }
         m.waiting = true;
         drop(m);
         (self.shared.notify)();
@@ -598,6 +601,8 @@ impl Shared {
             progress: &progress,
             id,
             serial: self.serial.fetch_add(1, SeqCst),
+            next_address: 0,
+            connected_address: None,
             wire: None,
             pending: VecDeque::new(),
             base: 0,
@@ -673,6 +678,8 @@ struct Sender<'a> {
     id: Token,
     ticket: Option<&'a Ticket>,
     serial: usize,
+    next_address: usize,
+    connected_address: Option<SocketAddr>,
     wire: Option<Wire>,
     pending: VecDeque<u8>,
     base: u64,
@@ -687,16 +694,16 @@ impl Sender<'_> {
         }
         Ok(())
     }
-    fn addresses(&self) -> Vec<SocketAddr> {
+    fn addresses(&mut self) -> Vec<SocketAddr> {
         let m = self.shared.model.lock().unwrap();
         m.peers
             .get(&self.job.id)
             .unwrap_or(&self.job.peer)
-            .addrs
-            .clone()
+            .address_batch(&mut self.next_address)
+            .to_vec()
     }
     fn abort(&self) {
-        let Some(addr) = self.addresses().first().copied() else {
+        let Some(addr) = self.connected_address else {
             return;
         };
         let _ = send_cancel(self.keys, &self.job.id, addr, self.id);
@@ -704,14 +711,14 @@ impl Sender<'_> {
     fn open(&mut self) -> io::Result<()> {
         self.check()?;
         let mut stream = None;
-        for addr in self.addresses().into_iter().take(6) {
+        for addr in self.addresses() {
             self.check()?;
             if let Ok(tcp) = TcpStream::connect_timeout(&addr, Duration::from_millis(1500)) {
-                stream = Some(tcp);
+                stream = Some((addr, tcp));
                 break;
             }
         }
-        let tcp = stream.ok_or_else(|| io::Error::from(io::ErrorKind::NotConnected))?;
+        let (addr, tcp) = stream.ok_or_else(|| io::Error::from(io::ErrorKind::NotConnected))?;
         let control = tcp.try_clone()?;
         self.shared
             .model
@@ -726,6 +733,7 @@ impl Sender<'_> {
         if session.pin != self.job.id {
             return Err(err("设备身份变化，已停止传输"));
         }
+        self.connected_address = Some(addr);
         let w = &mut *session.wire;
         w.write_all(if self.started || self.ticket.is_some_and(|t| t.active) {
             b"r"

@@ -47,6 +47,7 @@ pub(super) const EDGE_ON: u32 = 125;
 pub(super) const DIRECT_ON: u32 = 126;
 pub(super) const PANEL_KEY: u32 = 127;
 pub(super) const DIRECT_KEY: u32 = 128;
+pub(super) const OCR_KEY: u32 = 129;
 const INBOX_FOLDER: u32 = crate::quick_drop::INBOX;
 
 fn is_toggle(id: u32) -> bool {
@@ -112,11 +113,24 @@ unsafe fn set_login(enabled: bool) -> Result<(), &'static str> {
 const ROW: i32 = 66;
 const KEY_ROW: i32 = 60;
 const COLORS_ROW: i32 = KEY_ROW + ROW;
+const COLOR_BUTTON_TOP: i32 = COLORS_ROW + 18;
+const BORDER_BUTTON_LEFT: i32 = 257;
+const INK_BUTTON_LEFT: i32 = 350;
 const FOLDER_ROW: i32 = COLORS_ROW + ROW + 14;
 const RETENTION_ROW: i32 = FOLDER_ROW + ROW;
+const OCR_ROW: i32 = RETENTION_ROW + ROW;
 const FOOTER: i32 = RETENTION_ROW + ROW + 18;
 pub const SETTINGS_WIDTH: i32 = 510;
 pub const SETTINGS_HEIGHT: i32 = FOOTER + 34 + 20;
+const CONTENT_LEFT: i32 = 38;
+const CONTENT_RIGHT: i32 = SETTINGS_WIDTH - CONTENT_LEFT;
+const BUTTON_WIDTH: i32 = 112;
+const BUTTON_LEFT: i32 = CONTENT_RIGHT - BUTTON_WIDTH;
+const CONTROL_HEIGHT: i32 = 32;
+const CONTROL_TOP: i32 = (ROW - CONTROL_HEIGHT) / 2;
+const KEY_WIDTH: i32 = 188;
+const DIRECT_KEY_TOP: i32 = COLORS_ROW + ROW;
+const DIRECT_KEY_HEIGHT: i32 = CONTROL_HEIGHT + 14;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Colors {
@@ -210,60 +224,68 @@ impl Settings {
             (TRANSFER_ON, "启用快传", COLORS_ROW, config.transfer),
             (LOGIN, "开机启动", FOLDER_ROW, false),
             (DIRECT_ON, "直发", COLORS_ROW, config.direct),
-            (EDGE_ON, "拖放快传", KEY_ROW + ROW * 2, config.edge),
+            (EDGE_ON, "拖放快传", DIRECT_KEY_TOP, config.edge),
         ] {
-            let w = if id == DIRECT_ON { 62 } else { 100 };
+            let w = 100;
             let h = s.add(
                 id,
                 "BUTTON",
                 title,
-                [472 - w, y + 18, w, 30],
+                [CONTENT_RIGHT - w, y + 18, w, 30],
                 BS_AUTOCHECKBOX as u32 | WS_GROUP,
             );
             SendMessageW(h, BM_SETCHECK, on as usize, 0);
         }
         for action in ACTIONS {
-            let r = if action == Action::Direct {
-                [237, COLORS_ROW + 18, 168, 30]
-            } else {
-                [284, KEY_ROW + 18, 188, 30]
+            let top = match action {
+                Action::Capture | Action::Panel => KEY_ROW + CONTROL_TOP,
+                Action::Direct => DIRECT_KEY_TOP,
             };
+            let r = [CONTENT_RIGHT - KEY_WIDTH, top, KEY_WIDTH, CONTROL_HEIGHT];
             let key = s.add(action.control(), "msctls_hotkey32", "", r, 0);
             SendMessageW(key, HKM_SETHOTKEY, config.keys[action as usize] as usize, 0);
         }
+        let button = |top| [BUTTON_LEFT, top, BUTTON_WIDTH, CONTROL_HEIGHT];
         s.add(
             INBOX_FOLDER,
             "BUTTON",
             "打开文件夹",
-            [360, RETENTION_ROW + 17, 112, 32],
+            button(RETENTION_ROW + CONTROL_TOP),
             0,
         );
         s.add(
             BORDER_COLOR,
             "BUTTON",
             "选区",
-            [257, COLORS_ROW + 18, 56, 32],
+            [BORDER_BUTTON_LEFT, COLOR_BUTTON_TOP, 56, CONTROL_HEIGHT],
             0,
         );
         s.add(
             INK_COLOR,
             "BUTTON",
             "标注",
-            [350, COLORS_ROW + 18, 56, 32],
+            [INK_BUTTON_LEFT, COLOR_BUTTON_TOP, 56, CONTROL_HEIGHT],
             0,
         );
         s.add(
             RESET_COLORS,
             "BUTTON",
             "重置",
-            [418, COLORS_ROW + 18, 54, 32],
+            [418, COLOR_BUTTON_TOP, 54, CONTROL_HEIGHT],
             0,
         );
         s.add(
             FOLDER,
             "BUTTON",
             "打开文件夹",
-            [360, FOLDER_ROW + 18, 112, 32],
+            button(FOLDER_ROW + CONTROL_TOP),
+            0,
+        );
+        s.add(
+            OCR_KEY,
+            "BUTTON",
+            "配置 API Key",
+            button(OCR_ROW + CONTROL_TOP),
             0,
         );
         let amount = s.add(
@@ -290,7 +312,7 @@ impl Settings {
             APPLY,
             "BUTTON",
             "保存设置",
-            [374, FOOTER, 116, 34],
+            button(FOOTER),
             BS_DEFPUSHBUTTON as u32,
         );
         s.align_retention_fields();
@@ -332,41 +354,60 @@ impl Settings {
     unsafe fn checked(&self, id: u32) -> bool {
         SendDlgItemMessageW(self.hwnd, id as i32, BM_GETCHECK, 0, 0) == BST_CHECKED as isize
     }
-    fn footer(&self) -> i32 {
-        if self.page == TAB_GENERAL {
-            FOOTER - ROW
+    unsafe fn direct_height(&self) -> i32 {
+        if self.page == TAB_TRANSFER && self.checked(DIRECT_ON) {
+            DIRECT_KEY_HEIGHT
         } else {
-            FOOTER
+            0
+        }
+    }
+    fn footer(&self, direct_height: i32) -> i32 {
+        match self.page {
+            TAB_GENERAL => FOOTER - ROW,
+            TAB_CAPTURE => FOOTER + ROW,
+            _ => FOOTER + direct_height,
         }
     }
 
     pub(super) unsafe fn select_page(&mut self, page: u32) {
         self.page = page;
-        let footer = self.footer();
-        let direct = self.checked(DIRECT_ON);
+        let extra = self.direct_height();
+        let footer = self.footer(extra);
         let dpi = self.dpi as i32;
         let p = |n| (n * dpi + 48) / 96;
         for (h, r) in &mut self.children {
             let id = GetDlgCtrlID(*h) as u32;
             if is_tab(id) {
                 SendMessageW(*h, BM_SETCHECK, usize::from(id == page), 0);
-            } else if id == APPLY {
-                r[1] = footer;
+                continue;
+            }
+            let top = match id {
+                APPLY => footer,
+                EDGE_ON => DIRECT_KEY_TOP + extra + 18,
+                INBOX_FOLDER => RETENTION_ROW + extra + CONTROL_TOP,
+                _ => r[1],
+            };
+            if r[1] != top {
+                r[1] = top;
                 MoveWindow(
                     *h,
                     p(r[0]),
-                    p(footer),
+                    p(top),
                     p(r[0] + r[2]) - p(r[0]),
-                    p(footer + r[3]) - p(footer),
+                    p(top + r[3]) - p(top),
                     0,
                 );
-            } else {
+            }
+            if id != APPLY {
                 let visible = match id {
                     CAPTURE_ON | TRANSFER_ON | LOGIN => page == TAB_GENERAL,
                     PANEL_KEY | DIRECT_ON | EDGE_ON | INBOX_FOLDER => page == TAB_TRANSFER,
-                    DIRECT_KEY => page == TAB_TRANSFER && direct,
+                    DIRECT_KEY => extra > 0,
                     _ => page == TAB_CAPTURE,
                 };
+                if id == DIRECT_KEY {
+                    EnableWindow(*h, visible as i32);
+                }
                 ShowWindow(*h, if visible { SW_SHOWNA } else { SW_HIDE });
             }
         }
@@ -616,34 +657,49 @@ impl Settings {
         let mut client = RECT::default();
         GetClientRect(self.hwnd, &mut client);
         let heading = Font::new(p(14), 600);
+        let extra = self.direct_height();
+        let edge_row = DIRECT_KEY_TOP + extra;
+        let inbox_row = RETENTION_ROW + extra;
         crate::canvas::paint(dc, client, |canvas| {
             canvas.fill(client, colors.background);
-            let groups = match self.page {
-                TAB_GENERAL => [(KEY_ROW, 2), (FOLDER_ROW, 1)],
-                TAB_TRANSFER => [(KEY_ROW, 3), (RETENTION_ROW, 1)],
-                _ => [(KEY_ROW, 2), (FOLDER_ROW, 2)],
-            };
-            for (y, rows) in groups {
+            let group = |y, bottom, separators: &[i32]| {
+                let height = bottom - y;
                 if colors.high_contrast {
-                    canvas.rounded(r(20, y, 470, rows * ROW), rule, p(11));
+                    canvas.rounded(r(20, y, 470, height), rule, p(11));
                 }
-                canvas.rounded(r(21, y + 1, 468, rows * ROW - 2), colors.panel, p(10));
-                for i in 1..rows {
-                    canvas.fill(rect(p(38), p(y + i * ROW), p(472) - p(38), 1), rule);
+                canvas.rounded(r(21, y + 1, 468, height - 2), colors.panel, p(10));
+                for &separator in separators {
+                    canvas.fill(
+                        rect(
+                            p(CONTENT_LEFT),
+                            p(separator),
+                            p(CONTENT_RIGHT) - p(CONTENT_LEFT),
+                            1,
+                        ),
+                        rule,
+                    );
                 }
-            }
+            };
             let row = |y, title: &str, note: &str, width| {
-                canvas.label(&heading, title, r(38, y + 11, width, 23), ink, DT_LEFT);
+                canvas.label(
+                    &heading,
+                    title,
+                    r(CONTENT_LEFT, y + 11, width, 23),
+                    ink,
+                    DT_LEFT,
+                );
                 canvas.label(
                     &self.note,
                     note,
-                    r(38, y + 35, width, 20),
+                    r(CONTENT_LEFT, y + 35, width, 20),
                     secondary,
                     DT_LEFT,
                 );
             };
             let hint = match self.page {
                 TAB_GENERAL => {
+                    group(KEY_ROW, COLORS_ROW + ROW, &[COLORS_ROW]);
+                    group(FOLDER_ROW, FOLDER_ROW + ROW, &[]);
                     row(KEY_ROW, "截图", "框选屏幕、标注并复制图片路径", 325);
                     row(COLORS_ROW, "局域网快传", "在同一局域网收发文件和文本", 325);
                     row(FOLDER_ROW, "开机启动", "登录后自动在托盘运行 Luma", 325);
@@ -654,20 +710,31 @@ impl Settings {
                     }
                 }
                 TAB_TRANSFER => {
+                    group(KEY_ROW, edge_row + ROW, &[COLORS_ROW, edge_row]);
+                    group(inbox_row, inbox_row + ROW, &[]);
                     row(KEY_ROW, "打开快传面板", "拖入文件或按 Ctrl+V 发送", 232);
                     row(
                         COLORS_ROW,
                         "剪贴板直发",
                         "直接发送剪贴板内容给默认设备",
-                        195,
+                        324,
                     );
+                    if extra > 0 {
+                        canvas.label(
+                            &self.font,
+                            "直发快捷键",
+                            r(CONTENT_LEFT, DIRECT_KEY_TOP, 232, CONTROL_HEIGHT),
+                            ink,
+                            DT_LEFT,
+                        );
+                    }
                     row(
-                        KEY_ROW + 2 * ROW,
+                        edge_row,
                         "拖文件到屏幕右侧打开快传",
                         "默认设备在线时，拖到面板上松手即发",
                         324,
                     );
-                    row(RETENTION_ROW, "接收位置", "下载  /  Luma", 304);
+                    row(inbox_row, "接收位置", "下载  /  Luma", 304);
                     if !self.checked(TRANSFER_ON) {
                         "快传已关闭，可在「通用」中开启"
                     } else {
@@ -675,9 +742,12 @@ impl Settings {
                     }
                 }
                 _ => {
+                    group(KEY_ROW, COLORS_ROW + ROW, &[COLORS_ROW]);
+                    group(FOLDER_ROW, OCR_ROW + ROW, &[RETENTION_ROW, OCR_ROW]);
                     row(KEY_ROW, "开始截图", "点击右侧，按下新的快捷键", 232);
                     row(COLORS_ROW, "默认颜色", "选区边框不会出现在截图中", 186);
                     row(FOLDER_ROW, "保存位置", "图片  /  Luma", 310);
+                    row(OCR_ROW, "提取文字", "T 提取文字，Shift + T 翻译选区", 310);
                     row(
                         RETENTION_ROW,
                         "自动清理",
@@ -690,12 +760,18 @@ impl Settings {
                         InflateRect(&mut amount, -p(1), -p(1));
                     }
                     canvas.rounded(amount, colors.control, p(6));
-                    for (x, color) in [
-                        (229, self.pending_colors.border),
-                        (322, self.pending_colors.ink),
+                    // Inset in physical pixels so fractional DPI can't shift the inner circle.
+                    let radius = p(10);
+                    let stroke = p(1);
+                    let cy = (p(COLOR_BUTTON_TOP) + p(COLOR_BUTTON_TOP + CONTROL_HEIGHT)) / 2;
+                    for (left, color) in [
+                        (BORDER_BUTTON_LEFT, self.pending_colors.border),
+                        (INK_BUTTON_LEFT, self.pending_colors.ink),
                     ] {
-                        canvas.rounded(r(x, COLORS_ROW + 24, 20, 20), colors.note, p(10));
-                        canvas.rounded(r(x + 1, COLORS_ROW + 25, 18, 18), color, p(9));
+                        let cx = p(left) - p(18);
+                        let circle = |r| rect(cx - r, cy - r, 2 * r, 2 * r);
+                        canvas.rounded(circle(radius), colors.note, radius);
+                        canvas.rounded(circle(radius - stroke), color, radius - stroke);
                     }
                     if self.checked(CAPTURE_ON) {
                         "独立终端粘贴路径，其他窗口粘贴图片"
@@ -711,7 +787,12 @@ impl Settings {
             canvas.label(
                 &self.note,
                 hint,
-                r(22, self.footer(), 340, 34),
+                r(
+                    CONTENT_LEFT,
+                    self.footer(extra),
+                    BUTTON_LEFT - CONTENT_LEFT - 12,
+                    CONTROL_HEIGHT,
+                ),
                 color,
                 DT_LEFT,
             );

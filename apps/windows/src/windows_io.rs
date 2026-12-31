@@ -61,16 +61,7 @@ impl Library {
             "{:04}{:02}{:02}-{:02}{:02}{:02}",
             time.wYear, time.wMonth, time.wDay, time.wHour, time.wMinute, time.wSecond
         );
-        let mut png = vec![];
-        {
-            let mut encoder = png::Encoder::new(&mut png, w, h);
-            encoder.set_color(png::ColorType::Rgb);
-            encoder.set_depth(png::BitDepth::Eight);
-            encoder.set_compression(png::Compression::Fast);
-            let mut writer = encoder.write_header().map_err(io::Error::other)?;
-            writer.write_image_data(pixels).map_err(io::Error::other)?;
-            writer.finish().map_err(io::Error::other)?;
-        }
+        let png = luma_core::encode_png(pixels, w, h)?;
         let saved = save_png(&self.root, &self.receipts(), &stamp, &png)?;
         Ok(SavedShot {
             path: saved.path,
@@ -98,6 +89,13 @@ pub unsafe fn copy_path(hwnd: HWND, p: &Path) -> bool {
 pub unsafe fn copy_wide(hwnd: HWND, bytes: &[u16]) -> bool {
     write_clipboard(hwnd, Content::Text(bytes), None)
 }
+pub unsafe fn copy_rgb(hwnd: HWND, rgb: &[u8], w: u32, h: u32) -> bool {
+    write_clipboard(
+        hwnd,
+        Content::Bitmap(&crate::dib::from_rgb(rgb, w, h)),
+        None,
+    )
+}
 
 pub unsafe fn current_shot(owner: HWND, sequence: u32) -> bool {
     sequence != 0 && sequence == GetClipboardSequenceNumber() && GetClipboardOwner() == owner
@@ -118,6 +116,7 @@ pub unsafe fn copy_shot(
 
 enum Content<'a> {
     Text(&'a [u16]),
+    Bitmap(&'a [u8]),
     Image(&'a SavedShot),
 }
 
@@ -160,6 +159,7 @@ pub const CF_UNICODETEXT: u32 = 13;
 unsafe fn clipboard_blocks(content: Content<'_>) -> Option<Vec<(u32, Block)>> {
     let mut blocks = Vec::with_capacity(2);
     match content {
+        Content::Bitmap(data) => blocks.push((CF_DIB, Block::new(data)?)),
         Content::Image(shot) => {
             let png = RegisterClipboardFormatW(wide("PNG").as_ptr());
             if png != 0 {

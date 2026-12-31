@@ -22,7 +22,7 @@ unsafe fn child_bounds(hwnd: HWND, child: HWND) -> RECT {
     bounds
 }
 
-unsafe fn render_children(hwnd: HWND, dc: HDC) {
+pub(super) unsafe fn render_children(hwnd: HWND, dc: HDC) {
     let mut child = GetWindow(hwnd, GW_CHILD);
     while !child.is_null() {
         if GetWindowLongW(child, GWL_STYLE) as u32 & WS_VISIBLE == 0 {
@@ -48,6 +48,40 @@ unsafe fn render_children(hwnd: HWND, dc: HDC) {
 // dark, or draw black text on black. Sample the fill and the label separately.
 unsafe fn check_fields(hwnd: HWND, dc: HDC, colors: WindowColors, page: u32, dpi: i32) {
     let p = |n| (n * dpi + 48) / 96;
+    let bounds_of = |id: u32| child_bounds(hwnd, GetDlgItem(hwnd, id as i32));
+    let columns = |r: RECT| (r.left, r.right);
+    let save = bounds_of(APPLY);
+    if page == TAB_TRANSFER {
+        let panel = bounds_of(PANEL_KEY);
+        let direct = bounds_of(DIRECT_KEY);
+        let switch = bounds_of(DIRECT_ON);
+        assert_eq!(columns(panel), columns(direct));
+        assert_eq!(direct.right, switch.right);
+        assert!(switch.bottom < direct.top);
+        assert!(direct.bottom < bounds_of(EDGE_ON).top);
+        assert_eq!(switch.right, bounds_of(EDGE_ON).right);
+        assert_eq!(switch.right, save.right);
+        assert_eq!(columns(bounds_of(quick_drop::INBOX)), columns(save));
+    } else if page == TAB_CAPTURE {
+        assert_eq!(columns(bounds_of(FOLDER)), columns(save));
+        assert_eq!(columns(bounds_of(OCR_KEY)), columns(save));
+        let defaults = Colors::default();
+        for (id, fill) in [(BORDER_COLOR, defaults.border), (INK_COLOR, defaults.ink)] {
+            let button = bounds_of(id);
+            let x = button.left - p(18);
+            let y = (button.top + button.bottom) / 2;
+            assert_eq!(GetPixel(dc, x, y), bgr(fill));
+            // Sample just inside the outline on all four sides, allowing for antialiasing.
+            let r = p(10) - p(1);
+            for (dx, dy) in [(-r - 1, 0), (r, 0), (0, -r - 1), (0, r)] {
+                let green = (GetPixel(dc, x + dx, y + dy) >> 8) & 255;
+                assert!(
+                    green.abs_diff((colors.note >> 8) & 255) < 24,
+                    "uneven swatch outline for {id} at {dpi} DPI, offset ({dx}, {dy})"
+                );
+            }
+        }
+    }
     let toggles: &[u32] = match page {
         TAB_GENERAL => &[CAPTURE_ON, TRANSFER_ON, LOGIN],
         TAB_TRANSFER => &[DIRECT_ON, EDGE_ON],
@@ -59,6 +93,12 @@ unsafe fn check_fields(hwnd: HWND, dc: HDC, colors: WindowColors, page: u32, dpi
         let checked = SendMessageW(control, BM_GETCHECK, 0, 0) != 0;
         let x = bounds.right - p(if checked { 33 } else { 13 });
         let track = GetPixel(dc, x, (bounds.top + bounds.bottom) / 2);
+        // The last switch pixel is antialiased against the panel.
+        assert_ne!(
+            GetPixel(dc, save.right - 1, (bounds.top + bounds.bottom) / 2),
+            bgr(colors.panel),
+            "toggle {id} should reach the button edge at {dpi} DPI"
+        );
         assert_eq!(
             track,
             bgr(if checked { colors.accent } else { colors.rule }),
@@ -71,7 +111,19 @@ unsafe fn check_fields(hwnd: HWND, dc: HDC, colors: WindowColors, page: u32, dpi
         _ => &[],
     };
     for &id in fields {
-        let bounds = child_bounds(hwnd, GetDlgItem(hwnd, id as i32));
+        let child = GetDlgItem(hwnd, id as i32);
+        let bounds = child_bounds(hwnd, child);
+        if id != UNITS {
+            // WM_PRINT draws our rounded field but can miss a native outer frame.
+            let mut client = RECT::default();
+            GetClientRect(child, &mut client);
+            assert_eq!(
+                (client.right, client.bottom),
+                (bounds.right - bounds.left, bounds.bottom - bounds.top),
+                "hotkey {id} has a native frame at {dpi} DPI"
+            );
+            assert_eq!(GetPixel(dc, bounds.left, bounds.top), bgr(colors.panel));
+        }
         let x = |percent| bounds.left + (bounds.right - bounds.left) * percent / 100;
         let y = |percent| bounds.top + (bounds.bottom - bounds.top) * percent / 100;
         let sample = if id == UNITS { 65 } else { 8 };
@@ -99,7 +151,7 @@ unsafe fn check_fields(hwnd: HWND, dc: HDC, colors: WindowColors, page: u32, dpi
     }
 }
 
-unsafe fn write_preview(surface: &Surface, name: &str) {
+pub(super) unsafe fn write_preview(surface: &Surface, name: &str) {
     let Some(dir) = std::env::var_os("LUMA_TEST_IMAGES") else {
         return;
     };
@@ -212,6 +264,7 @@ fn settings_and_drop_share_system_surfaces() {
                         let mut guard = slot.borrow_mut();
                         let app = guard.as_mut().unwrap();
                         app.theme.colors = colors;
+                        app.settings.sync_hotkey_frames(colors.high_contrast);
                         app.settings.paint(form.dc, colors);
                         let panel = &mut app.drop_panel;
                         let image = panel.render_fixture(colors);
@@ -240,8 +293,38 @@ fn settings_and_drop_share_system_surfaces() {
                     }
                     if matches!(name, "dark" | "light") {
                         check_fields(h, form.dc, colors, page, dpi);
+                    } else if colors.high_contrast {
+                        let key = GetDlgItem(h, KEY as i32);
+                        assert_ne!(
+                            GetWindowLongW(key, GWL_EXSTYLE) as u32 & WS_EX_CLIENTEDGE,
+                            0
+                        );
                     }
                     write_preview(&form, &format!("{section}-{name}{suffix}"));
+                    if page == TAB_TRANSFER && name == "system" {
+                        let key = GetDlgItem(h, DIRECT_KEY as i32);
+                        let shortcut = SendMessageW(key, HKM_GETHOTKEY, 0, 0);
+                        let edge = GetDlgItem(h, EDGE_ON as i32);
+                        let expanded = child_bounds(h, edge).top;
+                        let toggle = || SendDlgItemMessageW(h, DIRECT_ON as i32, BM_CLICK, 0, 0);
+                        toggle();
+                        assert_eq!(GetWindowLongW(key, GWL_STYLE) as u32 & WS_VISIBLE, 0);
+                        assert_eq!(IsWindowEnabled(key), 0);
+                        let mut collapsed = RECT::default();
+                        GetClientRect(h, &mut collapsed);
+                        let shift = expanded - child_bounds(h, edge).top;
+                        assert!(shift > 0);
+                        assert!((bounds.bottom - collapsed.bottom - shift).abs() <= 1);
+                        let off = Surface::new(collapsed.right, collapsed.bottom).unwrap();
+                        with_settings(|settings, colors| settings.paint(off.dc, colors)).unwrap();
+                        render_children(h, off.dc);
+                        write_preview(&off, &format!("quick-off{suffix}"));
+                        toggle();
+                        assert_ne!(GetWindowLongW(key, GWL_STYLE) as u32 & WS_VISIBLE, 0);
+                        assert_ne!(IsWindowEnabled(key), 0);
+                        assert_eq!(child_bounds(h, edge).top, expanded);
+                        assert_eq!(SendMessageW(key, HKM_GETHOTKEY, 0, 0), shortcut);
+                    }
                     if page == TAB_GENERAL {
                         write_preview(&drop_image, &format!("drop-{name}{suffix}"));
                         for x in px(136)..px(198) {
@@ -261,6 +344,27 @@ fn settings_and_drop_share_system_surfaces() {
                     }
                 }
             }
+        }
+        if !system.high_contrast {
+            let tab = GetDlgItem(h, TAB_TRANSFER as i32);
+            let bounds = child_bounds(h, tab);
+            let form = Surface::new(bounds.right, bounds.bottom).unwrap();
+            let top = || {
+                render_children(h, form.dc);
+                GetPixel(form.dc, (bounds.left + bounds.right) / 2, bounds.top)
+            };
+            SetFocus(tab);
+            SendMessageW(
+                h,
+                WM_CHANGEUISTATE,
+                (UIS_CLEAR | (UISF_HIDEFOCUS << 16)) as usize,
+                0,
+            );
+            assert_eq!(top(), bgr(system.accent), "keyboard focus ring");
+            SendMessageW(tab, WM_LBUTTONDOWN, 1, 0x00080008);
+            SendMessageW(tab, WM_LBUTTONUP, 0, 0x00080008);
+            assert_ne!(top(), bgr(system.accent), "mouse click left a focus ring");
+            SetFocus(null_mut());
         }
         // A theme change must leave unsaved native input intact.
         let key = VK_F8 as usize | ((HOTKEYF_CONTROL | HOTKEYF_SHIFT) << 8) as usize;
@@ -326,6 +430,7 @@ fn settings_and_drop_share_system_surfaces() {
         DestroyWindow(app.overlay);
         DestroyWindow(h);
         drop(app);
+        crate::canvas::reset_for_test();
         if winrt {
             RoUninitialize()
         }

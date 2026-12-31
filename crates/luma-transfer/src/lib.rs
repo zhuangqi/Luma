@@ -1,5 +1,6 @@
 //! Local-only transfer engine shared by the two native hosts.
 //! Discovery is an address book, never an authority for a trusted identity.
+mod discovery;
 mod feedback;
 mod files;
 pub use feedback::Arrival;
@@ -10,7 +11,6 @@ mod resume;
 mod tls;
 use files::*;
 pub use files::{valid_received_name, Payload, MAX_IMAGE, MAX_TEXT};
-use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
@@ -27,7 +27,6 @@ use std::{
 };
 use tls::{Identity, Session};
 
-const SERVICE: &str = "_lumadrop._tcp.local.";
 fn lan(ip: std::net::Ipv4Addr) -> bool {
     if cfg!(test) {
         ip.is_loopback()
@@ -55,12 +54,22 @@ struct Trust {
     known: BTreeMap<String, String>,
     target: String,
 }
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 struct Endpoint {
     name: String,
     addrs: Vec<SocketAddr>,
     service: String,
     pair_ready: bool,
+}
+impl Endpoint {
+    // Discovery keeps a canonical order. Limit each connection attempt,
+    // then continue with the next batch even if the address list is unchanged.
+    fn address_batch(&self, next: &mut usize) -> &[SocketAddr] {
+        let start = if *next < self.addrs.len() { *next } else { 0 };
+        let end = (start + 6).min(self.addrs.len());
+        *next = if end == self.addrs.len() { 0 } else { end };
+        &self.addrs[start..end]
+    }
 }
 #[derive(Clone, Serialize)]
 pub struct Peer {
@@ -118,6 +127,7 @@ struct Model {
     waiting: bool,
     trust: Trust,
     peers: HashMap<String, Endpoint>,
+    pair_offsets: HashMap<String, usize>,
     status: String,
     pair: Option<Pair>,
     buffered: usize,
@@ -135,6 +145,7 @@ struct Model {
     notices: Notices,
     local: String,
     open: bool,
+    discovery_wake: Option<flume::Sender<()>>,
     port: u16,
     active: HashMap<usize, (Option<String>, TcpStream)>,
     // Cancelled jobs can still be draining behind an offline peer. Keep
@@ -142,6 +153,12 @@ struct Model {
     outgoing: Vec<(String, Arc<AtomicBool>)>,
 }
 impl Model {
+    fn pairing_addresses<'a>(&mut self, id: &str, peer: &'a Endpoint) -> &'a [SocketAddr] {
+        self.pair_offsets
+            .retain(|key, _| self.peers.contains_key(key) || key == id);
+        peer.address_batch(self.pair_offsets.entry(id.to_owned()).or_default())
+    }
+
     fn remove_suspended(&mut self, key: &resume::Key) -> bool {
         let n = self.suspended.len();
         self.suspended.retain(|(k, _)| k != key);
@@ -310,7 +327,11 @@ impl Hub {
         view
     }
     pub fn panel(&self, open: bool) {
-        self.shared.model.lock().unwrap().open = open;
+        let mut m = self.shared.model.lock().unwrap();
+        m.open = open;
+        if open {
+            m.wake_discovery();
+        }
     }
     pub fn confirm(&self, token: usize, ok: bool) {
         let m = self.shared.model.lock().unwrap();
@@ -610,39 +631,13 @@ impl Shared {
         }
         let listener = TcpListener::bind((if cfg!(test) { "127.0.0.1" } else { "0.0.0.0" }, 0))?;
         let port = listener.local_addr()?.port();
-        let mdns = ServiceDaemon::new().map_err(io::Error::other)?;
-        if cfg!(test) {
-            mdns.disable_interface(mdns_sd::IfKind::All)
-                .map_err(io::Error::other)?;
-            mdns.enable_interface(mdns_sd::IfKind::LoopbackV4)
-                .map_err(io::Error::other)?;
-        } else {
-            mdns.disable_interface(vec![mdns_sd::IfKind::IPv6, mdns_sd::IfKind::LoopbackV4])
-                .map_err(io::Error::other)?;
-        }
-        let short = &id[..16];
-        let service = ServiceInfo::new(
-            SERVICE,
-            short,
-            &format!("luma-{short}.local."),
-            "",
-            port,
-            &[("id", id.as_str()), ("name", name.as_str()), ("pair", "2")][..],
-        )
-        .map_err(io::Error::other)?
-        .enable_addr_auto();
-        let fullname = service.get_fullname().to_owned();
-        let events = mdns.browse(SERVICE).map_err(io::Error::other)?;
-        mdns.register(service).map_err(io::Error::other)?;
+        let (discovery, events) = discovery::Discovery::new(&id, &name, port)?;
         let mut lanes = [Vec::new(), Vec::new()];
         let recovering = !restored.jobs.is_empty();
         {
             let mut m = self.model.lock().unwrap();
             // A disable or orderly close may have overtaken discovery setup.
             if self.stop.load(SeqCst) || self.disabled.load(SeqCst) {
-                drop(m);
-                let _ = mdns.unregister(&fullname);
-                let _ = mdns.shutdown();
                 return Ok(());
             }
             m.cancel_token += 1;
@@ -665,57 +660,7 @@ impl Shared {
             .into(),
             Notice::Status,
         );
-        let s = self.clone();
-        thread::spawn(move || {
-            while let Ok(event) = events.recv() {
-                if s.stop.load(SeqCst) {
-                    break;
-                }
-                let mut m = s.model.lock().unwrap();
-                match event {
-                    ServiceEvent::ServiceResolved(info) => {
-                        let Some(key) = info.get_property_val_str("id") else {
-                            continue;
-                        };
-                        if key == id
-                            || key.len() != 64
-                            || !key.bytes().all(|c| c.is_ascii_hexdigit())
-                            || (!m.peers.contains_key(key) && m.peers.len() >= 128)
-                        {
-                            continue;
-                        }
-                        let addrs: Vec<_> = info
-                            .get_addresses_v4()
-                            .into_iter()
-                            .filter(|a| lan(*a))
-                            .map(|a| SocketAddr::from((a, info.get_port())))
-                            .collect();
-                        if addrs.is_empty() {
-                            continue;
-                        }
-                        m.peers.insert(
-                            key.to_owned(),
-                            Endpoint {
-                                name: clean(info.get_property_val_str("name").unwrap_or("Luma")),
-                                addrs,
-                                service: info.get_fullname().into(),
-                                pair_ready: info.get_property_val_str("pair") == Some("2"),
-                            },
-                        );
-                        if m.status == "等待附近设备…" {
-                            m.status = "局域网加密直传".into()
-                        }
-                    }
-                    ServiceEvent::ServiceRemoved(_, name) => {
-                        m.peers.retain(|_, p| p.service != name)
-                    }
-                    _ => continue,
-                }
-                drop(m);
-                s.changed.notify_all();
-                (s.notify)();
-            }
-        });
+        discovery.watch(self, id, events);
         // Keep short clipboard messages responsive while a large folder is streaming.
         for (rx, jobs) in queues.into_iter().zip(lanes) {
             self.start_queue(identity.clone(), rx, jobs);
@@ -738,8 +683,6 @@ impl Shared {
                 c.fetch_sub(1, SeqCst);
             });
         }
-        let _ = mdns.unregister(&fullname);
-        let _ = mdns.shutdown();
         self.model.lock().unwrap().port = 0;
         Ok(())
     }
@@ -934,11 +877,13 @@ impl Shared {
         if job.cancelled.load(SeqCst) {
             return Err(err("已取消"));
         }
-        let tcp = job
-            .peer
-            .addrs
+        let addresses = self
+            .model
+            .lock()
+            .unwrap()
+            .pairing_addresses(&job.id, &job.peer);
+        let tcp = addresses
             .iter()
-            .take(6)
             .find_map(|a| TcpStream::connect_timeout(a, Duration::from_secs(2)).ok())
             .ok_or_else(|| err("连接失败，请检查局域网权限和防火墙"))?;
         self.track(tcp, Some(job.id.clone()), |tcp| {
