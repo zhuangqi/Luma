@@ -195,27 +195,16 @@ final class CaptureView: NSView {
     }
     handles.path = dots
     updateMarks(s)
-    hint.isHidden = toolbarHidden || (exists && s.idle == 0 && dragHit == 32)
+    hint.isHidden = !exists || toolbarHidden || (s.idle == 0 && dragHit == 32)
     if !hint.isHidden {
-      let label: String
-      if exists {
-        label = "\(Int(s.area.w)) × \(Int(s.area.h)) px"
-      } else {
-        let click = preview == nil ? "" : "单击选中窗口    ·    "
-        label = click + "拖动框选    ·    ⌘A 全屏    ·    Esc 取消"
-      }
+      let label = "\(Int(s.area.w)) × \(Int(s.area.h)) px"
       if hint.stringValue != label {
         hint.stringValue = label
         hint.sizeToFit()
         hint.setFrameSize(.init(width: hint.frame.width + 20, height: hint.frame.height + 10))
       }
-      let x =
-        exists
-        ? min(a.minX, bounds.width - hint.frame.width - 8) : bounds.midX - hint.frame.width / 2
-      let y =
-        exists
-        ? (a.minY > 40 ? a.minY - hint.frame.height - 8 : a.minY + 8)
-        : max(60, bounds.height * 0.18)
+      let x = min(a.minX, bounds.width - hint.frame.width - 8)
+      let y = a.minY > 40 ? a.minY - hint.frame.height - 8 : a.minY + 8
       hint.setFrameOrigin(CGPoint(x: max(8, x), y: min(bounds.height - hint.frame.height - 4, y)))
     }
     toolbar.isHidden = !exists || toolbarHidden || (s.idle == 0 && dragHit != 32)

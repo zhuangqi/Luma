@@ -102,21 +102,6 @@ impl Editor {
     fn px(&self, x: i32) -> i32 {
         (x as f64 * self.scale).round() as i32
     }
-    fn hint(&self, window: bool) -> (RECT, &'static str) {
-        let (width, text) = if window {
-            (
-                440,
-                "单击选中窗口   ·   拖动框选   ·   Ctrl+A 全屏   ·   Esc 取消",
-            )
-        } else {
-            (320, "拖动框选   ·   Ctrl+A 全屏   ·   Esc 取消")
-        };
-        let w = self.px(width);
-        (
-            rect((self.shot.w - w) / 2, self.shot.h / 5, w, self.px(34)),
-            text,
-        )
-    }
     // Called after the overlay becomes visible and when resetting without a move.
     pub unsafe fn refresh_pointer(&mut self, hwnd: HWND) {
         let mut pt = POINT::default();
@@ -152,9 +137,6 @@ impl Editor {
                 a.h as i32 + pad * 2,
             );
             InvalidateRect(hwnd, &dirty, 0);
-        }
-        if self.preview.is_some() != next.is_some() {
-            InvalidateRect(hwnd, &self.hint(true).0, 0);
         }
         self.preview = next;
     }
@@ -332,11 +314,6 @@ impl Editor {
                     DT_CENTER,
                 );
             }
-        }
-        if !s.area.valid() {
-            let (hint, text) = self.hint(self.preview.is_some());
-            rounded(dc, hint, 0x151722, self.px(9));
-            label(dc, &self.font, text, hint, 0xffffff, DT_CENTER);
         }
         let tools = self.buttons();
         if let (Some(first), Some(last)) = (tools.first(), tools.last()) {
