@@ -467,6 +467,11 @@ impl App {
             return Some(1);
         }
         if h == self.overlay {
+            // The editor sets its cursor on pointer moves and tool changes.
+            // Don't reset it to the class crosshair before every mouse move.
+            if msg == WM_SETCURSOR && l as u16 == HTCLIENT as u16 && self.editor.is_some() {
+                return Some(1);
+            }
             if matches!(
                 msg,
                 WM_LBUTTONDOWN

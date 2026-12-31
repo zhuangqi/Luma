@@ -51,6 +51,7 @@ final class CaptureView: NSView {
   private var dragHit: UInt8 = 0
   private var mouseIsDown = false
   private var pointer: CGPoint?
+  private var penCursor: (width: CGFloat, rgb: UInt32, cursor: NSCursor)?
   private(set) var windowPreview: CGRect?
 
   override var isFlipped: Bool { true }
@@ -61,8 +62,9 @@ final class CaptureView: NSView {
     borderRGB: UInt32 = Preferences.defaultBorder,
     inkRGB: UInt32 = Preferences.defaultInk
   ) {
-    model = CanvasModel(image, size: size, windowRects: windowRects)
-    toolbar = CaptureToolbar(inkRGB: inkRGB)
+    let model = CanvasModel(image, size: size, windowRects: windowRects)
+    self.model = model
+    toolbar = CaptureToolbar(inkRGB: inkRGB, scale: model.sx)
     luma_tool(model.raw, DrawMode.select, inkRGB, model.state.width)
     super.init(frame: CGRect(origin: .zero, size: size))
     wantsLayer = true
@@ -120,7 +122,39 @@ final class CaptureView: NSView {
   }
   override func resetCursorRects() {
     addCursorRect(bounds, cursor: .crosshair)
+    if model.state.mode == DrawMode.pen, let penCursor {
+      let area = model.selection
+      if area.width > 8 && area.height > 8 {
+        addCursorRect(area.insetBy(dx: 4, dy: 4), cursor: penCursor.cursor)
+      }
+    }
     if !toolbar.isHidden { addCursorRect(toolbar.frame, cursor: .arrow) }
+  }
+
+  private func updatePenCursor(_ s: LumaState) {
+    let width = CGFloat(s.width)
+    let rgb = s.rgb
+    guard s.mode == DrawMode.pen, penCursor?.width != width || penCursor?.rgb != rgb else {
+      return
+    }
+    let image = NSImage(size: NSSize(width: 24, height: 24), flipped: false) { _ in
+      guard let c = NSGraphicsContext.current?.cgContext else { return false }
+      c.translateBy(x: 12, y: 12)
+      let tip = CGRect(x: -width / 2, y: -width / 2, width: width, height: width)
+      for pad in [CGFloat(2), 1] {
+        c.setFillColor(CGColor(gray: pad == 2 ? 0 : 1, alpha: 1))
+        c.fillEllipse(in: tip.insetBy(dx: -pad, dy: -pad))
+        for _ in 0..<4 {
+          let tick = CGRect(x: 8, y: -0.5, width: 3, height: 1)
+          c.fill(tick.insetBy(dx: 1 - pad, dy: 1 - pad))
+          c.rotate(by: .pi / 2)
+        }
+      }
+      c.setFillColor(srgb(rgb))
+      c.fillEllipse(in: tip)
+      return true
+    }
+    penCursor = (width, rgb, NSCursor(image: image, hotSpot: NSPoint(x: 12, y: 12)))
   }
 
   private func updateMarks(_ s: LumaState) {
@@ -220,7 +254,11 @@ final class CaptureView: NSView {
       if toolbar.frame.intersects(hint.frame) { hint.isHidden = true }
     }
     CATransaction.commit()
-    if !hoverOnly && s.idle != 0 { window?.invalidateCursorRects(for: self) }
+    if !hoverOnly && s.idle != 0 {
+      updatePenCursor(s)
+      window?.invalidateCursorRects(for: self)
+      if let pointer, window?.isKeyWindow == true { updateCursor(at: pointer) }
+    }
   }
 
   func action(_ tool: Tool) {
@@ -236,9 +274,7 @@ final class CaptureView: NSView {
     case .pen: luma_tool(m, DrawMode.pen, s.rgb, s.width)
     case .rectangle: luma_tool(m, DrawMode.rectangle, s.rgb, s.width)
     case .color(let c): luma_tool(m, s.mode, c, s.width)
-    case .width:
-      let next = ((thickness.firstIndex(of: s.width) ?? 0) + 1) % thickness.count
-      luma_tool(m, s.mode, s.rgb, thickness[next])
+    case .width(let i): luma_tool(m, s.mode, s.rgb, thickness[i])
     case .undo: luma_undo(m)
     case .redo: luma_redo(m)
     case .reset:
@@ -281,6 +317,13 @@ final class CaptureView: NSView {
     case 11: action(.pen)
     case 9: action(.select)
     case 15: action(.rectangle)
+    case 33, 30:  // [ and ]
+      let s = model.state
+      guard event.modifierFlags.intersection([.shift, .control, .option]).isEmpty,
+        s.area.valid, s.mode != DrawMode.select, let i = thickness.firstIndex(of: s.width)
+      else { return false }
+      let step = event.keyCode == 33 ? -1 : 1
+      action(.width(min(max(i + step, 0), thickness.count - 1)))
     case 45: action(.reset)
     case 48:
       if model.state.area.valid {
@@ -334,6 +377,9 @@ final class CaptureView: NSView {
   override func mouseMoved(with event: NSEvent) {
     let p = point(event)
     hover(at: p)
+    updateCursor(at: p)
+  }
+  private func updateCursor(at p: CGPoint) {
     // The canvas already has a crosshair. A preview has no handles or tools.
     if windowPreview != nil { return }
     if !toolbar.isHidden && toolbar.frame.contains(p) {
@@ -344,6 +390,7 @@ final class CaptureView: NSView {
     case 1, 2: NSCursor.resizeLeftRight.set()
     case 4, 8: NSCursor.resizeUpDown.set()
     case 16: NSCursor.openHand.set()
+    case 32 where model.state.mode == DrawMode.pen: (penCursor?.cursor ?? .crosshair).set()
     default: NSCursor.crosshair.set()
     }
   }

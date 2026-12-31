@@ -3,13 +3,12 @@ import AppKit
 enum Tool: Hashable {
   case select, rectangle, pen
   case color(UInt32)
-  case width, undo, redo, reset, cancel, finish
+  case width(Int), undo, redo, reset, cancel, finish
 }
 
 private final class ToolButton: NSButton {
   var tool: Tool = .select
   var selected = false { didSet { needsDisplay = true } }
-  var lineWidth: CGFloat = 3 { didSet { needsDisplay = true } }
   var hover = false { didSet { needsDisplay = true } }
   var symbol: String?
   override var acceptsFirstResponder: Bool { false }
@@ -57,9 +56,9 @@ private final class ToolButton: NSButton {
       c.setStrokeColor(CGColor(gray: 1, alpha: 0.35))
       c.setLineWidth(0.65)
       c.strokeEllipse(in: circle)
-    case .width:
+    case .width(let i):
       c.setFillColor(CGColor(gray: 1, alpha: 1))
-      let r = 1.3 + lineWidth / 2
+      let r: CGFloat = [2, 3, 5, 7][i]
       c.fillEllipse(in: CGRect(x: mid.x - r, y: mid.y - r, width: r * 2, height: r * 2))
     case .finish:
       let style: [NSAttributedString.Key: Any] = [
@@ -92,7 +91,7 @@ final class CaptureToolbar: NSView {
   private var buttons: [ToolButton] = []
   private var dividers: [NSView] = []
   override var isFlipped: Bool { true }
-  init(inkRGB: UInt32) {
+  init(inkRGB: UInt32, scale: CGFloat) {
     super.init(frame: .zero)
     wantsLayer = true
     layer?.backgroundColor = srgb(0x171a23, alpha: 0.975)
@@ -127,13 +126,15 @@ final class CaptureToolbar: NSView {
     if !palette.contains(inkRGB) {
       add(.color(inkRGB), nil, "自定义标注色", 24)
     }
-    add(.width, nil, "切换笔画粗细")
+    for (i, width) in thickness.enumerated() {
+      add(.width(i), nil, "笔画粗细 \((width * scale).formatted()) px", 24)
+    }
     add(.undo, "arrow.uturn.backward", "撤销  ⌘Z")
     add(.redo, "arrow.uturn.forward", "重做  ⇧⌘Z")
     add(.reset, "viewfinder", "重新框选  N")
     add(.cancel, "xmark", "取消  Esc")
     add(.finish, nil, "保存并复制截图  ↩", 58)
-    for _ in 0..<3 {
+    for _ in 0..<4 {
       let v = NSView(frame: CGRect(x: 0, y: 12, width: 1, height: 18))
       v.wantsLayer = true
       v.layer?.backgroundColor = CGColor(gray: 1, alpha: 0.18)
@@ -153,10 +154,10 @@ final class CaptureToolbar: NSView {
       case .select: b.selected = s.mode == DrawMode.select
       case .rectangle: b.selected = s.mode == DrawMode.rectangle
       case .pen: b.selected = s.mode == DrawMode.pen
-      case .width:
+      case .width(let index):
         b.isHidden = s.mode == DrawMode.select
-        b.lineWidth = s.width
-        b.toolTip = "当前 \(s.width.formatted()) pt，点按切换粗细"
+        b.selected = s.width == thickness[index]
+        b.setAccessibilityValue(b.selected ? 1 : 0)
       case .color(let c):
         b.isHidden = s.mode == DrawMode.select
         b.selected = c == s.rgb
@@ -165,7 +166,7 @@ final class CaptureToolbar: NSView {
       default: break
       }
       if b.isHidden { continue }
-      if b.tool == .color(palette[0]) || b.tool == .undo || b.tool == .cancel {
+      if b.tool == .color(palette[0]) || b.tool == .width(0) || b.tool == .undo || b.tool == .cancel {
         dividers[i].isHidden = false
         dividers[i].setFrameOrigin(CGPoint(x: x + 5, y: 12))
         i += 1

@@ -5,6 +5,7 @@ use std::ptr::null_mut;
 use windows_sys::Win32::{
     Foundation::*,
     Graphics::{Gdi::*, GdiPlus as gp},
+    UI::WindowsAndMessaging::*,
 };
 
 pub struct GdiPlus(usize);
@@ -144,6 +145,62 @@ impl Drop for Surface {
             SelectObject(self.dc, self.old);
             DeleteObject(self.bmp);
             DeleteDC(self.dc);
+        }
+    }
+}
+
+// The native cursor follows the pen without repainting the captured surface.
+pub struct PenCursor {
+    pub handle: HCURSOR,
+    pub width: f64,
+    pub rgb: u32,
+}
+impl PenCursor {
+    pub unsafe fn new(width: f64, rgb: u32, scale: f64) -> Option<Self> {
+        let center = (12. * scale).round() as i32;
+        let size = center * 2 + 1;
+        let bitmap = Surface::raster(size, size, |x, y| {
+            let x = (x - center as f32 - 0.5).abs();
+            let y = (y - center as f32 - 0.5).abs();
+            let d = x.hypot(y) - width as f32 / 2.;
+            let unit = scale as f32;
+            // Four short ticks keep the finest pen visible on busy backgrounds.
+            let tick = (x.min(y) - unit * 0.5)
+                .max(8. * unit - x.max(y))
+                .max(x.max(y) - 11. * unit);
+            let coverage = |distance: f32| (0.5 - distance).clamp(0., 1.);
+            let ink = coverage(d);
+            let white = coverage((d - unit).min(tick)) - ink;
+            let alpha = coverage((d - 2. * unit).min(tick - unit));
+            let channel = |shift: u32| {
+                let value = ((rgb >> shift) & 255) as f32 * ink + 255. * white;
+                (value.round() as u32) << shift
+            };
+            ((alpha * 255.).round() as u32) << 24 | channel(16) | channel(8) | channel(0)
+        })?;
+        let mask = CreateBitmap(size, size, 1, 1, std::ptr::null());
+        if mask.is_null() {
+            return None;
+        }
+        SelectObject(bitmap.dc, bitmap.old);
+        let handle = CreateIconIndirect(&ICONINFO {
+            fIcon: 0,
+            xHotspot: center as u32,
+            yHotspot: center as u32,
+            hbmMask: mask,
+            hbmColor: bitmap.bmp,
+        });
+        DeleteObject(mask);
+        (!handle.is_null()).then(|| Self { handle, width, rgb })
+    }
+}
+impl Drop for PenCursor {
+    fn drop(&mut self) {
+        unsafe {
+            if GetCursor() == self.handle {
+                SetCursor(LoadCursorW(null_mut(), IDC_CROSS));
+            }
+            DestroyIcon(self.handle);
         }
     }
 }

@@ -665,7 +665,17 @@ private func streamError(_ code: SCStreamError.Code) -> NSError {
     rgb(selectionImage, x: 70 * factor, y: 315 * factor) == 0xffffff,
     "white crop border on light content")
   view.action(.color(0xffcd31))
-  view.action(.width)
+  let widths = view.toolbar.subviews.compactMap { $0 as? NSButton }
+    .filter { $0.toolTip?.hasPrefix("笔画粗细") == true }
+  try expect(widths.count == 4 && view.model.state.width == 3, "four presets, second selected")
+  try expect(widths[0].toolTip == "笔画粗细 3 px", "width tooltip uses 2x source pixels")
+  widths[3].performClick(nil)
+  key(30)
+  try expect(view.model.state.width == 10, "right bracket stops at the thickest width")
+  widths[0].performClick(nil)
+  key(33)
+  try expect(view.model.state.width == 1.5, "left bracket stops at the finest width")
+  widths[2].performClick(nil)
   try expect(
     view.model.state.mode == DrawMode.rectangle && view.model.state.width == 6,
     "changing color and width preserves mode")
@@ -678,7 +688,12 @@ private func streamError(_ code: SCStreamError.Code) -> NSError {
   key(11)
   view.action(.color(0xff514c))
   try expect(view.model.state.mode == DrawMode.pen, "B activates brush")
+  key(33)
+  try expect(view.model.state.width == 3, "left bracket decreases pen width")
+  key(30)
   mouse(.leftMouseDown, 240, 150)
+  key(33)
+  try expect(view.model.state.width == 6, "shortcuts cannot change an active stroke")
   for n in 0..<60 {
     mouse(.leftMouseDragged, 240 + CGFloat(n) * 3.5, 150 + 32 * sin(Double(n) / 9))
   }
@@ -712,6 +727,9 @@ private func streamError(_ code: SCStreamError.Code) -> NSError {
   try expect(rgb(result, x: 310, y: 120) == 0x294a6e, "unfilled inner area")
   try expect(rgb(result, x: 340, y: 160) == 0xff514c, "red curve inside rectangle")
   key(9)
+  key(33)
+  try expect(widths.allSatisfy { $0.isHidden } && view.model.state.width == 6,
+    "selection mode hides and ignores stroke widths")
   mouse(.leftMouseDown, 280, 250)
   mouse(.leftMouseDragged, 310, 270)
   let preview = try render(view, "test-move-preview")

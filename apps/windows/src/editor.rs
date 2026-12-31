@@ -16,7 +16,8 @@ enum Tool {
     Pen,
     Rectangle,
     Color(u32),
-    Width,
+    Divider,
+    Width(usize),
     Undo,
     Redo,
     Reset,
@@ -28,7 +29,7 @@ pub enum Decision {
     Close,
     Save,
 }
-type Button = (Tool, RECT, String);
+type Button = (Tool, RECT, &'static str);
 pub struct Editor {
     pub screen: RECT,
     pub shot: Surface,
@@ -36,6 +37,8 @@ pub struct Editor {
     buf: Surface,
     pub model: Session,
     preview: Option<Rect>,
+    hovered_width: Option<usize>,
+    pen_cursor: Option<PenCursor>,
     colors: Colors,
     scale: f64,
     font: Font,
@@ -91,6 +94,8 @@ impl Editor {
             buf,
             model,
             preview: None,
+            hovered_width: None,
+            pen_cursor: None,
             colors,
             scale,
             font,
@@ -113,18 +118,55 @@ impl Editor {
         });
         self.hover(hwnd, cursor);
     }
+    unsafe fn cursor_for(&mut self, p: Point, button: Option<Tool>) -> HCURSOR {
+        if let Some(tool) = button {
+            let id = if tool == Tool::Divider {
+                IDC_ARROW
+            } else {
+                IDC_HAND
+            };
+            return LoadCursorW(std::ptr::null_mut(), id);
+        }
+        if self.model.mode == Mode::Pen && self.model.hit(p) == DRAW {
+            let width = self.model.stroke_width_px();
+            let rgb = self.model.rgb;
+            if self
+                .pen_cursor
+                .as_ref()
+                .is_none_or(|c| c.width != width || c.rgb != rgb)
+            {
+                self.pen_cursor = PenCursor::new(width, rgb, self.scale);
+            }
+            if let Some(c) = &self.pen_cursor {
+                return c.handle;
+            }
+        }
+        LoadCursorW(std::ptr::null_mut(), IDC_CROSS)
+    }
     unsafe fn hover(&mut self, hwnd: HWND, cursor: Option<Point>) {
+        if !self.drag {
+            let button = cursor.and_then(|p| self.button_at(p));
+            let hovered = match button {
+                Some(Tool::Width(i)) => Some(i),
+                _ => None,
+            };
+            if hovered != self.hovered_width {
+                if self.hovered_width.is_none() {
+                    self.track_leave(hwnd);
+                }
+                self.hovered_width = hovered;
+                InvalidateRect(hwnd, null(), 0);
+            }
+            if let Some(p) = cursor {
+                SetCursor(self.cursor_for(p, button));
+            }
+        }
         let next = cursor.and_then(|p| self.model.window_preview(p));
         if self.preview == next {
             return;
         }
         if self.preview.is_none() {
-            TrackMouseEvent(&mut TRACKMOUSEEVENT {
-                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
-                dwFlags: TME_LEAVE,
-                hwndTrack: hwnd,
-                ..Default::default()
-            });
+            self.track_leave(hwnd);
         }
         // Moving within the same candidate is allocation-free and never paints.
         // On transitions, restore only the previous cutout and reveal the next.
@@ -140,40 +182,22 @@ impl Editor {
         }
         self.preview = next;
     }
-    fn buttons(&self) -> Vec<Button> {
+    unsafe fn track_leave(&self, hwnd: HWND) {
+        TrackMouseEvent(&mut TRACKMOUSEEVENT {
+            cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+            dwFlags: TME_LEAVE,
+            hwndTrack: hwnd,
+            ..Default::default()
+        });
+    }
+    fn toolbar_y(&self) -> Option<i32> {
         let s = &self.model;
         let a = s.area;
         if !a.valid() || self.hide || (!s.idle() && s.mode == Mode::Select) {
-            return vec![];
+            return None;
         }
-        let mut items = vec![
-            (Tool::Select, 50, "选区".into()),
-            (Tool::Rectangle, 50, "矩形".into()),
-            (Tool::Pen, 50, "画笔".into()),
-        ];
-        if s.mode != Mode::Select {
-            for rgb in COLORS {
-                items.push((Tool::Color(rgb), 24, "".into()));
-            }
-            if !COLORS.contains(&self.colors.ink) {
-                items.push((Tool::Color(self.colors.ink), 24, String::new()));
-            }
-            let pixels = (s.stroke_width_px() * 1000.).round() / 1000.;
-            items.push((Tool::Width, 66, format!("{pixels} px")));
-        }
-        items.extend([
-            (Tool::Undo, 46, "撤销".into()),
-            (Tool::Redo, 46, "重做".into()),
-            (Tool::Reset, 46, "重选".into()),
-            (Tool::Cancel, 46, "取消".into()),
-            (Tool::Finish, 57, "完成".into()),
-        ]);
-        let width: i32 = items.iter().map(|(_, w, _)| self.px(*w)).sum();
         let h = self.px(32);
         let margin = self.px(12);
-        let mut x = (a.right() as i32 - width)
-            .min(self.shot.w - width - margin)
-            .max(margin);
         let mut y = a.bottom() as i32 + margin;
         if y + h + margin > self.shot.h {
             y = a.y as i32 - h - margin;
@@ -181,10 +205,63 @@ impl Editor {
         if y < margin {
             y = (a.bottom() as i32 - h - margin).max(margin);
         }
+        Some(y)
+    }
+    fn button_at(&self, p: Point) -> Option<Tool> {
+        // Most mouse moves are over the canvas. Skip button layout outside the bar.
+        let y = self.toolbar_y()?;
+        if p.y < y as f64 || p.y >= (y + self.px(32)) as f64 {
+            return None;
+        }
+        self.buttons()
+            .into_iter()
+            .find_map(|(t, r, _)| (p.x >= r.left as f64 && p.x < r.right as f64).then_some(t))
+    }
+    fn buttons(&self) -> Vec<Button> {
+        let Some(y) = self.toolbar_y() else {
+            return vec![];
+        };
+        let s = &self.model;
+        let a = s.area;
+        let mut items = vec![
+            (Tool::Select, 50, "选区"),
+            (Tool::Rectangle, 50, "矩形"),
+            (Tool::Pen, 50, "画笔"),
+        ];
+        if s.mode != Mode::Select {
+            for rgb in COLORS {
+                items.push((Tool::Color(rgb), 24, ""));
+            }
+            if !COLORS.contains(&self.colors.ink) {
+                items.push((Tool::Color(self.colors.ink), 24, ""));
+            }
+            items.push((Tool::Divider, 11, ""));
+            items.extend((0..WIDTHS.len()).map(|i| (Tool::Width(i), 24, "")));
+            items.push((Tool::Divider, 11, ""));
+        }
+        items.extend([
+            (Tool::Undo, 46, "撤销"),
+            (Tool::Redo, 46, "重做"),
+            (Tool::Reset, 46, "重选"),
+            (Tool::Cancel, 46, "取消"),
+            (Tool::Finish, 57, "完成"),
+        ]);
+        let margin = self.px(12);
+        let width: i32 = items.iter().map(|(_, w, _)| self.px(*w)).sum();
+        // On narrow displays reduce text padding to keep the dots easy to click.
+        let excess = (width + 2 * margin - self.shot.w).max(0);
+        let labels = items.iter().filter(|(_, _, text)| !text.is_empty()).count() as i32;
+        let trim = ((excess + labels - 1) / labels).min(self.px(12));
+        let width = width - trim * labels;
+        let h = self.px(32);
+        let mut x = (a.right() as i32 - width)
+            .min(self.shot.w - width - margin)
+            .max(margin);
         items
             .into_iter()
             .map(|(tool, w, t)| {
-                let r = rect(x, y, self.px(w), h);
+                let padding = if t.is_empty() { 0 } else { trim };
+                let r = rect(x, y, self.px(w) - padding, h);
                 x = r.right;
                 (tool, r, t)
             })
@@ -203,10 +280,7 @@ impl Editor {
             Tool::Pen if s.area.valid() => s.mode = Mode::Pen,
             Tool::Rectangle if s.area.valid() => s.mode = Mode::Rectangle,
             Tool::Color(rgb) => s.rgb = rgb,
-            Tool::Width => {
-                s.width = WIDTHS
-                    [(WIDTHS.iter().position(|w| *w == s.width).unwrap_or(0) + 1) % WIDTHS.len()]
-            }
+            Tool::Width(i) => s.width = WIDTHS[i],
             Tool::Undo => s.undo(),
             Tool::Redo => s.redo(),
             Tool::Reset => {
@@ -328,9 +402,52 @@ impl Editor {
             for (t, mut r, text) in tools {
                 r.left += self.px(1);
                 r.right -= self.px(1);
+                let mid = (r.left + r.right) / 2;
+                let cy = (r.top + r.bottom) / 2;
+                if t == Tool::Divider {
+                    fill(
+                        dc,
+                        rect(mid, cy - self.px(9), self.px(1), self.px(18)),
+                        0x454852,
+                    );
+                    continue;
+                }
+                if let Tool::Width(i) = t {
+                    let hovered = self.hovered_width == Some(i);
+                    let selected = s.width == WIDTHS[i];
+                    if selected || hovered {
+                        r.top += self.px(3);
+                        r.bottom -= self.px(3);
+                        rounded(
+                            dc,
+                            r,
+                            if selected { 0x465163 } else { 0x2c3240 },
+                            self.px(6),
+                        );
+                    }
+                    let q = self.px([2, 3, 5, 7][i]);
+                    rounded(dc, rect(mid - q, cy - q, q * 2, q * 2), 0xf5f6fb, q);
+                    if hovered {
+                        let pixels = (WIDTHS[i] * self.scale * 1000.).round() / 1000.;
+                        let top = if bar.top >= self.px(36) {
+                            bar.top - self.px(33)
+                        } else {
+                            bar.bottom + self.px(6)
+                        };
+                        let tip = rect(mid - self.px(40), top, self.px(80), self.px(27));
+                        rounded(dc, tip, 0x161922, self.px(6));
+                        label(
+                            dc,
+                            &self.font,
+                            &format!("{pixels} px"),
+                            tip,
+                            0xffffff,
+                            DT_CENTER,
+                        );
+                    }
+                    continue;
+                }
                 if let Tool::Color(rgb) = t {
-                    let mid = (r.left + r.right) / 2;
-                    let cy = (r.top + r.bottom) / 2;
                     if rgb == s.rgb {
                         let q = self.px(10);
                         rounded(dc, rect(mid - q, cy - q, q * 2, q * 2), 0xf5f6fb, q);
@@ -341,7 +458,11 @@ impl Editor {
                             q,
                         );
                     }
-                    let q = self.px(7);
+                    let mut q = self.px(7);
+                    if rgb & 0xc0c0c0 == 0 {
+                        rounded(dc, rect(mid - q, cy - q, q * 2, q * 2), 0x646977, q);
+                        q -= self.px(1);
+                    }
                     rounded(dc, rect(mid - q, cy - q, q * 2, q * 2), rgb, q);
                     continue;
                 }
@@ -359,7 +480,7 @@ impl Editor {
                 label(
                     dc,
                     &self.font,
-                    &text,
+                    text,
                     r,
                     if muted { 0x757b89 } else { 0xffffff },
                     DT_CENTER,
@@ -375,13 +496,7 @@ impl Editor {
         match msg {
             WM_RBUTTONDOWN | WM_CLOSE | WM_DISPLAYCHANGE | WM_CANCELMODE => return Decision::Close,
             WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
-                let button = self.buttons().into_iter().find(|(_, r, _)| {
-                    p.x >= r.left as f64
-                        && p.x < r.right as f64
-                        && p.y >= r.top as f64
-                        && p.y < r.bottom as f64
-                });
-                if let Some((t, _, _)) = button {
+                if let Some(t) = self.button_at(p) {
                     result = self.tool(t);
                 } else if msg == WM_LBUTTONDBLCLK
                     && (self.model.hit(p) == MOVE
@@ -390,6 +505,7 @@ impl Editor {
                     return Decision::Save;
                 } else {
                     self.drag = true;
+                    self.hovered_width = None;
                     self.drawing_pen = self.model.mode == Mode::Pen && self.model.hit(p) == DRAW;
                     SetCapture(hwnd);
                     self.model.down(p);
@@ -458,6 +574,22 @@ impl Editor {
                     VK_B => result = self.tool(Tool::Pen),
                     VK_V => result = self.tool(Tool::Select),
                     VK_R => result = self.tool(Tool::Rectangle),
+                    VK_OEM_4 | VK_OEM_6
+                        if !ctrl
+                            && !shift
+                            && msg == WM_KEYDOWN
+                            && self.model.area.valid()
+                            && self.model.mode != Mode::Select =>
+                    {
+                        let i = WIDTHS
+                            .iter()
+                            .position(|v| *v == self.model.width)
+                            .unwrap_or(1);
+                        let delta = if w as u16 == VK_OEM_4 { -1 } else { 1 };
+                        result = self.tool(Tool::Width(
+                            i.saturating_add_signed(delta).min(WIDTHS.len() - 1),
+                        ));
+                    }
                     VK_N => result = self.tool(Tool::Reset),
                     VK_TAB if self.model.area.valid() => self.hide = !self.hide,
                     _ => return Decision::Keep,
@@ -467,8 +599,13 @@ impl Editor {
         }
         if self.model.area.valid() {
             self.preview = None;
-        } else if !self.drag {
-            self.refresh_pointer(hwnd);
+        }
+        if !self.drag {
+            if matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN) {
+                self.refresh_pointer(hwnd);
+            } else {
+                self.hover(hwnd, Some(p));
+            }
         }
         InvalidateRect(hwnd, null(), 0);
         result
@@ -478,6 +615,118 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    unsafe fn hidden_window() -> HWND {
+        let hwnd = CreateWindowExW(
+            0,
+            windows_sys::w!("STATIC"),
+            null(),
+            WS_POPUP,
+            0,
+            0,
+            1024,
+            640,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            null(),
+        );
+        assert!(!hwnd.is_null());
+        hwnd
+    }
+
+    #[test]
+    fn width_buttons_shortcuts_and_pen_cursor_follow_display_scale() {
+        unsafe {
+            let _graphics = GdiPlus::start().unwrap();
+            let screen = rect(0, 0, 1024, 640);
+            let shot = Surface::new(1024, 640).unwrap();
+            let output = Surface::new(1024, 640).unwrap();
+            fill(shot.dc, screen, 0xf5f7fb);
+            let mut e = Editor::from_surface(screen, shot, 1.25, Colors::default()).unwrap();
+            let hwnd = hidden_window();
+            e.model.all();
+            assert_eq!(e.model.width, 3.);
+            let widths: Vec<_> = e
+                .buttons()
+                .into_iter()
+                .filter(|(t, _, _)| matches!(t, Tool::Width(_)))
+                .collect();
+            assert_eq!(widths.len(), 4);
+            for i in [3, 1, 2, 0] {
+                let (_, r, label) = widths[i];
+                assert!(label.is_empty());
+                let x = (r.left + r.right) / 2;
+                let y = (r.top + r.bottom) / 2;
+                let xy = (x | y << 16) as isize;
+                e.event(hwnd, WM_MOUSEMOVE, 0, xy);
+                assert_eq!(e.hovered_width, Some(i));
+                e.event(hwnd, WM_LBUTTONDOWN, 0, xy);
+                assert_eq!(e.model.width, WIDTHS[i]);
+                assert_eq!(e.model.mode, Mode::Rectangle);
+                assert!(e.model.strokes.is_empty());
+                e.paint(output.dc, screen);
+                assert_eq!(GetPixel(output.dc, x, y), bgr(0xf5f6fb));
+                assert_eq!(GetPixel(output.dc, x, y + e.px(9)), bgr(0x465163));
+            }
+            e.event(hwnd, WM_MOUSELEAVE, 0, 0);
+            assert_eq!(e.hovered_width, None);
+            e.event(hwnd, WM_KEYDOWN, VK_OEM_4 as usize, 0);
+            assert_eq!(e.model.width, 1.5);
+            e.event(hwnd, WM_KEYDOWN, VK_B as usize, 0);
+            for width in [3., 6., 10., 10.] {
+                e.event(hwnd, WM_KEYDOWN, VK_OEM_6 as usize, 0);
+                e.event(hwnd, WM_MOUSEMOVE, 0, 300 | 200 << 16);
+                assert_eq!(e.model.width, width);
+                let cursor = e.pen_cursor.as_ref().unwrap();
+                assert_eq!(cursor.width, width * 1.25);
+                assert_eq!(cursor.handle, GetCursor());
+                assert_eq!(cursor.rgb, e.model.rgb);
+            }
+            e.event(hwnd, WM_LBUTTONDOWN, 0, 300 | 200 << 16);
+            e.event(hwnd, WM_KEYDOWN, VK_OEM_4 as usize, 0);
+            e.event(hwnd, WM_LBUTTONUP, 0, 600 | 200 << 16);
+            assert_eq!(e.model.width, 10.);
+            e.event(hwnd, WM_KEYDOWN, VK_OEM_4 as usize, 0);
+            assert_eq!(e.model.width, 6.);
+            assert_eq!(e.model.strokes[0].width, 12.5);
+            e.event(hwnd, WM_KEYDOWN, VK_V as usize, 0);
+            e.event(hwnd, WM_KEYDOWN, VK_OEM_4 as usize, 0);
+            assert_eq!(e.model.width, 6.);
+            assert!(e
+                .buttons()
+                .iter()
+                .all(|(t, _, _)| !matches!(t, Tool::Width(_))));
+            DestroyWindow(hwnd);
+        }
+    }
+
+    #[test]
+    fn width_picker_fits_a_narrow_screen_with_custom_ink() {
+        unsafe {
+            let _graphics = GdiPlus::start().unwrap();
+            let screen = rect(0, 0, 960, 720);
+            let shot = Surface::new(960, 720).unwrap();
+            let colors = Colors {
+                ink: 0x789abc,
+                ..Default::default()
+            };
+            let mut e = Editor::from_surface(screen, shot, 1.5, colors).unwrap();
+            e.model.all();
+            let buttons = e.buttons();
+            let (tool, r, _) = buttons.last().unwrap();
+            assert!(*tool == Tool::Finish);
+            assert!(r.right + e.px(5) <= screen.right);
+            assert!(buttons.iter().any(|(t, _, _)| *t == Tool::Color(0x789abc)));
+            for (tool, r, _) in buttons {
+                let center = Point::new(
+                    ((r.left + r.right) / 2) as f64,
+                    ((r.top + r.bottom) / 2) as f64,
+                );
+                assert!(e.button_at(center) == Some(tool));
+            }
+        }
+    }
 
     #[test]
     fn window_hover_click_and_manual_drag_on_a_frozen_surface() {
@@ -493,21 +742,7 @@ mod tests {
             let back = Rect::from_corners(p(200., 20.), p(990., 590.));
             e.model.set_window_rects(vec![front, back]);
             // Hidden window for capture/paint messages, no desktop screenshot.
-            let hwnd = CreateWindowExW(
-                0,
-                windows_sys::w!("STATIC"),
-                null(),
-                WS_POPUP,
-                0,
-                0,
-                1024,
-                640,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                null(),
-            );
-            assert!(!hwnd.is_null());
+            let hwnd = hidden_window();
             let xy = |x: isize, y: isize| x | (y << 16);
             e.event(hwnd, WM_MOUSEMOVE, 0, xy(300, 300));
             assert_eq!(e.preview, Some(front));
